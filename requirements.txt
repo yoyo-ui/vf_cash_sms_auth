@@ -1,0 +1,7 @@
+pyserial
+plyer
+gspread
+oauth2client
+flask
+werkzeug
+python-escpos

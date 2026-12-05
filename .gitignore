@@ -1,0 +1,15 @@
+# secrets and runtime data - never commit these
+credentials.json
+vfcash_config.json
+security_db.json
+vfcash_offline_backup.csv
+vfcash_offline_backup.csv.tmp
+pos_system.log*
+selftest_error.txt
+
+# build output
+build/
+dist/
+*.spec
+__pycache__/
+.pytest_cache/

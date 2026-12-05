@@ -1,0 +1,305 @@
+import csv
+import threading
+import time
+from datetime import datetime
+
+from conftest import approve, balance_reply, payment, statuses
+
+
+# ---------------------------------------------------------------- SMS parsing / filtering
+def test_unknown_sender_is_ignored(make_app):
+    app = make_app()
+    app.process_sms("+201000000000", payment(100, 1100, 111111111))
+    app.process_sms("SOMEONE", payment(100, 1100, 111111112))
+    assert app.rows_by_iid == {} and app.printed == []
+
+
+def test_valid_payment_is_recorded_and_printed(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+    assert statuses(app) == {"1": "OK"} and len(app.printed) == 1
+    assert app.daily_totals == {"VF-CASH": 100.0}
+
+
+def test_malformed_numbers_do_not_crash(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", "received Amount . from 01000000001 Txn 111111111 Balance 5")
+    app.process_sms("VF-CASH", "received Amount 1.2.3 from 01000000001 Txn 111111112 Balance 5")
+    app.process_sms("VF-CASH", "received Amount 10 from 01000000001 Txn 111111113 Balance 1.2.3")
+    app.process_sms("VF-CASH", None)          # type safety
+    assert "3" in statuses(app) or statuses(app) == {}   # last one may pass without balance -> review; never raises
+
+
+def test_amount_limits(make_app):
+    app = make_app(max_amount="500")
+    app.process_sms("VF-CASH", payment(501, 1000, 111111111))
+    app.process_sms("VF-CASH", payment(0, 1000, 111111112))
+    assert app.rows_by_iid == {}
+
+
+def test_alias_names_are_one_wallet(make_app):
+    app = make_app()
+    app.process_sms("ORANGECASH", payment(70, 5070, 222222221))
+    app.process_sms("ORANGE CASH", payment(30, 5100, 222222222))
+    assert set(statuses(app).values()) == {"OK"} and list(app.daily_totals) == ["ORANGE CASH"]
+
+
+# ---------------------------------------------------------------- balance check
+def test_balance_is_tracked_per_wallet(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+    app.process_sms("ORANGE CASH", payment(70, 5070, 222222221))
+    app.process_sms("VF-CASH", payment(50, 1150, 111111112))
+    assert set(statuses(app).values()) == {"OK"}
+
+
+def test_mismatch_and_missing_balance_need_review(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+    app.process_sms("VF-CASH", payment(20, 9999, 111111113))
+    app.process_sms("VF-CASH", "received Amount 20 from 01000000001 Txn 111111114")
+    s = statuses(app)
+    assert s["3"].startswith("REVIEW") and s["4"].startswith("REVIEW (No balance")
+    assert app.daily_totals == {"VF-CASH": 100.0}                       # review items are not counted
+    assert app.security_db["balances"]["VF-CASH"] == 1100.0             # and do not move the baseline
+
+
+def test_parallel_duplicates_are_accepted_once(make_app):
+    app = make_app()
+    threads = [threading.Thread(target=app.process_sms, args=("VF-CASH", payment(10, 9999, 333333333)))
+               for _ in range(20)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(app.rows_by_iid) == 1
+
+
+# ---------------------------------------------------------------- approval
+def _review_chain(app):
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))   # OK
+    app.process_sms("VF-CASH", payment(100, 1500, 111111112))   # REVIEW (outside withdrawal)
+    app.process_sms("VF-CASH", payment(50, 1550, 111111113))    # chained
+
+
+def test_approval_never_rolls_the_baseline_back(make_app):
+    app = make_app(auto_approve_enabled=False)
+    _review_chain(app)
+    approve(app, "111111113")
+    assert app.security_db["balances"]["VF-CASH"] == 1550.0
+    approve(app, "111111112")
+    assert app.security_db["balances"]["VF-CASH"] == 1550.0
+    assert app.daily_totals["VF-CASH"] == 250.0
+
+
+def test_chain_auto_approval_and_cap(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+    app.process_sms("VF-CASH", payment(100, 1500, 111111112))
+    app.process_sms("VF-CASH", payment(50, 1550, 111111113))
+    app.process_sms("VF-CASH", payment(2000, 3550, 111111114))  # above the 1000 limit
+    app.process_sms("VF-CASH", payment(10, 3560, 111111115))
+    app.process_sms("VF-CASH", payment(30, 777, 111111116))     # unrelated
+    approve(app, "111111112")
+    s = statuses(app)
+    assert s["2"] == "OK (Approved)" and s["3"] == "OK (Auto-approved)"
+    assert s["4"].startswith("REVIEW") and s["5"].startswith("REVIEW") and s["6"].startswith("REVIEW")
+    approve(app, "111111114")                                    # cashier approves the big one
+    s = statuses(app)
+    assert s["5"] == "OK (Auto-approved)" and s["6"].startswith("REVIEW")
+
+
+def test_csv_failure_aborts_the_approval(make_app, pos, monkeypatch):
+    app = make_app()
+    _review_chain(app)
+    monkeypatch.setattr(pos.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError("open in Excel")))
+    before = dict(app.daily_totals)
+    approve(app, "111111112")
+    assert app.daily_totals == before and "VF-CASH_111111112" in app.security_db["pending_balances"]
+
+
+def test_csv_appends_survive_concurrent_rewrites(make_app, pos):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+
+    def appender():
+        for i in range(40):
+            app.process_sms("WE PAY", payment(1, i + 1, f"55{i:07d}"))
+
+    def rewriter():
+        for _ in range(30):
+            app.update_csv_status("VF-CASH_111111111", "OK")
+    threads = [threading.Thread(target=appender), threading.Thread(target=rewriter)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    with open(pos.BACKUP_FILE, encoding="utf-8-sig") as f:
+        rows = list(csv.reader(f))[1:]
+    assert sum(1 for r in rows if r[2] == "WE PAY") == 40
+
+
+# ---------------------------------------------------------------- balance replies
+def _setup_pending(make_app, **kw):
+    app = make_app(**kw)
+    _review_chain(app)
+    return app
+
+
+def test_balance_reply_approves_the_matching_chain(make_app):
+    app = _setup_pending(make_app)
+    app.process_sms("VF-CASH", balance_reply("1550.00", "026289602506"))
+    assert statuses(app) == {"1": "OK", "2": "OK (Verified by balance)", "3": "OK (Verified by balance)"}
+    assert app.daily_totals["VF-CASH"] == 250.0 and app.security_db["balances"]["VF-CASH"] == 1550.0
+
+
+def test_stale_reply_is_ignored(make_app):
+    app = _setup_pending(make_app)
+    app.process_sms("VF-CASH", balance_reply("77.04", "026289602505", datetime(2026, 11, 28, 23, 12)))
+    app.process_sms("VF-CASH", balance_reply("1550.00", "026289602507", datetime(2020, 1, 1, 0, 0)))
+    assert statuses(app)["2"].startswith("REVIEW")
+
+
+def test_same_reply_twice_counts_once(make_app):
+    app = _setup_pending(make_app)
+    app.process_sms("VF-CASH", balance_reply("1550.00", "026289602506"))
+    app.process_sms("VF-CASH", balance_reply("1550.00", "026289602506"))
+    assert len(app.recent_balance_msgs) == 1
+
+
+def test_reply_matching_nothing_refreshes_baseline_only(make_app):
+    app = _setup_pending(make_app)
+    app.process_sms("VF-CASH", balance_reply("1400.00", "026289602508"))
+    assert statuses(app)["2"].startswith("REVIEW") and app.security_db["balances"]["VF-CASH"] == 1400.0
+
+
+def test_conflicting_replies_approve_nothing(make_app):
+    app = _setup_pending(make_app)
+    later = []
+    app.root.after = lambda ms, fn, *a: later.append((fn, a))   # the 10 s settle delay
+    app.process_sms("VF-CASH", balance_reply("1550.00", "026289602509"))
+    app.process_sms("VF-CASH", balance_reply("1400.00", "026289602510"))
+    for fn, a in later:
+        fn(*a)
+    assert statuses(app)["2"].startswith("REVIEW") and statuses(app)["3"].startswith("REVIEW")
+
+
+def test_reply_above_limit_is_left_for_the_cashier(make_app):
+    app = make_app(auto_approve_max="40")
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))
+    app.process_sms("VF-CASH", payment(100, 1500, 111111112))
+    app.process_sms("VF-CASH", balance_reply("1500", "026289602511"))
+    assert statuses(app)["2"].startswith("REVIEW")
+
+
+def test_arm_mode_and_switch(make_app):
+    app = _setup_pending(make_app, verify_require_arm=True)
+    app.process_sms("VF-CASH", balance_reply("1550", "026289602512"))
+    assert statuses(app)["2"].startswith("REVIEW")
+    app.verify_armed_until = time.time() + 100
+    app.process_sms("VF-CASH", balance_reply("1550", "026289602513"))
+    assert statuses(app)["2"] == "OK (Verified by balance)"
+    off = _setup_pending(make_app, balance_verify_enabled=False)
+    off.process_sms("VF-CASH", balance_reply("1550", "026289602514"))
+    assert statuses(off)["2"].startswith("REVIEW")
+
+
+# ---------------------------------------------------------------- storage / migration
+def test_old_security_db_formats_are_migrated(make_app):
+    app = make_app()
+    app.security_db.update({"balances": {"VF-CASH": {"val": 1000.0, "seq": 5}, "WE PAY": 500.0},
+                            "pending_balances": {"VF-CASH_999999991": {"val": 1200.0, "seq": 7},
+                                                 "WE PAY_888888881": 520.0},
+                            "txn_counter": 9})
+    app._migrate_db()
+    db = app.security_db
+    assert db["balances"] == {"VF-CASH": 1000.0, "WE PAY": 500.0} and db["balance_seq"]["VF-CASH"] == 5
+    assert db["pending_balances"]["VF-CASH_999999991"]["balance"] == 1200.0 and db["seq"] == 9
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111))     # must not raise
+    assert statuses(app) == {"1": "OK"}
+
+
+def test_reprint_keeps_the_leading_zero_of_the_sender(make_app):
+    app = make_app()
+    app.process_sms("VF-CASH", payment(100, 1100, 111111111, phone="01000000001"))
+    app.tree.selection.return_value = (app.iid["VF-CASH_111111111"],)
+    app.reprint_selected()
+    assert app.printed[-1][2] == "01000000001"
+
+
+# ---------------------------------------------------------------- webhook
+def test_webhook_rules(make_app):
+    app = make_app()
+    client = app.flask_app.test_client()
+    app.is_running = False
+    assert client.post("/vfcash", json={}).status_code == 503
+    app.is_running = True
+    assert client.post("/vfcash", json=[1]).status_code == 400
+    assert client.post("/vfcash", json={"key": "é", "sender": "x", "message": "y"}).status_code == 401
+    assert client.post("/vfcash", json={"key": "k" * 16, "sender": 1, "message": "y"}).status_code == 400
+    assert client.post("/vfcash", json={"key": "k" * 16, "sender": "VF-CASH",
+                                        "message": payment(5, 5, 444444444)}).status_code == 200
+    assert len(app.rows_by_iid) == 1
+
+
+def test_webhook_bans_after_five_bad_keys(make_app):
+    app = make_app()
+    client = app.flask_app.test_client()
+    codes = [client.post("/vfcash", json={"key": "bad"}).status_code for _ in range(6)]
+    assert codes[:5] == [401] * 5 and codes[5] == 429
+
+
+# ---------------------------------------------------------------- serial listener
+def test_serial_reads_every_message_and_reconnects(make_app, pos):
+    app = make_app()
+    got, opened = [], [0]
+    app.process_sms = lambda s, m: got.append((s, m))
+
+    class FakeSerial:
+        def __init__(self, *a, **k):
+            opened[0] += 1
+            if opened[0] == 1:
+                raise OSError("no device")          # the first open fails -> must retry, not die
+            self.closed = False
+        def write(self, b): pass
+        def close(self): self.closed = True
+        def read_all(self):
+            return (b'+CMGL: 1,"REC UNREAD","VF-CASH",,"x"\nA 1\n'
+                    b'+CMGL: 2,"REC UNREAD","VF-CASH",,"x"\nB 2\n'
+                    b'+CMGL: 3,"REC UNREAD","VF-CASH",,"x"\nC 3\n')       # no OK: reply cut off
+    pos.serial.Serial = FakeSerial
+
+    class FastEvent(threading.Event):
+        def wait(self, timeout=None):
+            return super().wait(min(timeout or 0, 0.05))
+    stop = FastEvent()
+    t = threading.Thread(target=app.start_serial_listener, args=(stop,))
+    t.start()
+    time.sleep(0.5)
+    stop.set()
+    t.join(3)
+    assert opened[0] >= 2 and not t.is_alive()
+    assert [m.strip() for _, m in got[:3]] == ["A 1", "B 2", "C 3"]
+
+
+def test_server_can_be_stopped_and_restarted(make_app):
+    import json
+    import urllib.error
+    import urllib.request
+    app = make_app()
+    for _ in range(2):
+        t = threading.Thread(target=app.start_android_listener, args=(threading.Event(),))
+        t.start()
+        time.sleep(0.5)
+        req = urllib.request.Request("http://127.0.0.1:5099/vfcash", data=json.dumps({"key": "bad"}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req)
+            assert False, "expected 401"
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        server, app.http_server = app.http_server, None
+        threading.Thread(target=server.shutdown).start()
+        t.join(5)
+        assert not t.is_alive()
+
+
+# ---------------------------------------------------------------- packaging smoke test
+def test_selftest_passes_with_libraries_present(pos):
+    assert pos.run_selftest() == 0
