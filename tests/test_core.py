@@ -301,5 +301,9 @@ def test_server_can_be_stopped_and_restarted(make_app):
 
 
 # ---------------------------------------------------------------- packaging smoke test
-def test_selftest_passes_with_libraries_present(pos):
+def test_selftest_passes_with_libraries_present(pos, monkeypatch):
+    import sys
+    from unittest.mock import MagicMock
+    # plyer is stubbed as a plain mock here; on Windows the selftest imports its win notification module
+    monkeypatch.setitem(sys.modules, "plyer.platforms.win.notification", MagicMock())
     assert pos.run_selftest() == 0
