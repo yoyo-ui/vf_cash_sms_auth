@@ -1,7 +1,11 @@
-pyserial
-plyer
-gspread
-oauth2client
-flask
-werkzeug
-python-escpos
+pyserial>=3.5,<4.0
+plyer>=2.1.0,<3.0
+oauth2client>=4.1.3,<5.0
+gspread>=5.7.0,<6.2.0; python_version < "3.9"
+gspread>=5.12.0,<7.0.0; python_version >= "3.9"
+flask>=2.2.5,<3.1.0; python_version < "3.9"
+flask>=2.3.0,<4.0.0; python_version >= "3.9"
+werkzeug>=2.2.3,<3.1.0; python_version < "3.9"
+werkzeug>=2.3.0,<4.0.0; python_version >= "3.9"
+python-escpos>=3.0,<3.2; python_version < "3.9"
+python-escpos>=3.1,<4.0; python_version >= "3.9"

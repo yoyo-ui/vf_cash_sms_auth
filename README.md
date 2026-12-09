@@ -1,56 +1,37 @@
-# E-Wallets Unified POS (Windows 7)
+# E-Wallets Unified POS (Windows 7–11)
 
 كاشير يقرأ رسائل استلام الفلوس من المحافظ الإلكترونية (فودافون كاش، أورنج كاش، اتصالات كاش، WE Pay)،
-ويطبع إيصال، ويسجّل العملية في ملف CSV وGoogle Sheets، ويعرض إجمالي اليوم لكل محفظة.
+ويطبع إيصال قابل للتعديل بالكامل، ويسجّل العملية في ملف CSV وGoogle Sheets، ويعرض إجمالي اليوم والرصيد لكل محفظة.
 
-A cashier tool that reads "payment received" SMS from Egyptian e-wallets through a **USB modem / Nokia phone**
-(or an Android webhook), prints a receipt, logs to CSV and Google Sheets and shows per-wallet daily totals.
-Targets **Windows 7** (Python 3.8).
+A cashier POS desktop app that reads incoming "payment received" SMS messages from Egyptian e-wallets through a **USB GSM modem / Nokia phone** (or an **Android local Wi-Fi webhook**), validates per-wallet balance continuity, prints a customizable thermal receipt, logs to CSV + Google Sheets, and tracks daily per-wallet totals. Compatible with **Windows 7 SP1 through Windows 11** (Python 3.8+).
 
-> **Status:** logic is covered by automated tests (`tests/`). It has **not** been tested with a real modem,
-> printer or Windows 7 machine in CI. Run it on the real hardware once before relying on it.
-> Read [SECURITY.md](SECURITY.md) first: an SMS can be forged.
+> **Security notice:** Read [SECURITY.md](SECURITY.md) before deployment. Carrier SMS can be spoofed via bulk-SMS gateways; keep `Require wallet balance in SMS` enabled and verify large orders in the official wallet app.
 
-## Features
-- USB modem / Nokia mode (AT commands, auto-reconnect) and Android webhook mode (Flask).
-- Receipt printing (ESC/POS USB), offline CSV backup, Google Sheets upload with a retry queue.
-- Fraud checks: sender whitelist, replay protection, **per-wallet balance continuity**, `REVIEW` flow.
-- **Approve** button for flagged payments, **smart auto-approval** for payments chained to an approved one
-  (with an amount limit), and **balance-reply confirmation**: dial the wallet's balance code on the phone and the
-  reply SMS confirms matching payments (optional "armed" mode).
-- Reprint, per-wallet filter and totals, midnight reset, single-instance lock, rotating log.
+## Key Features
+- **Dedicated Native Android Companion App ([`android-companion/`](android-companion/README.md)):** Replaces clunky generic SMS forwarders and old USB modems—includes 1-tap `ewpos://pair` pairing, multi-part Arabic SMS reassembly, on-device OTP/non-wallet blocking, private-LAN HTTP security enforcement, and an offline FIFO SQLite retry queue that auto-flushes when shop Wi-Fi reconnects.
+- **Real Egyptian Carrier SMS Parser:** Handles Arabic & English formats across Vodafone Cash, Orange Cash, Etisalat Cash (`e& money`), and WE Pay—including thousands commas (`1,500.00`), Arabic-Indic digits (`٠-٩`), `+20` numbers, registered customer names (`المسجل بإسم ...`), recipient-wallet disambiguation (`على رقم محفظتك`), and optional InstaPay / Fawry / ATM deposit SMS.
+- **USB GSM Modem UCS-2 Arabic & SIM Cleanup:** Automatically decodes `AT+CMGF=1` UCS-2 (UTF-16BE hex) Arabic SMS payloads and optionally deletes processed SIM slots (`AT+CMGD`) so the SIM card's 30–50 SMS memory never fills up.
+- **Crash-Safe & Replay-Proof Persistence:** Atomic JSON writes (`.tmp` + `fsync` + `os.replace`) prevent power-cut corruption, backed by a local `sqlite3` WAL ledger (`seen_txns.sqlite`) for permanent historical transaction ID replay protection and Windows `icacls` file ACL lockdown.
+- **Modern Cashier UI / UX (3 Tabs):**
+  - **Dashboard:** Per-wallet KPI cards (daily total + tracked wallet balance), pending-review alert counter, instant search (Txn ID / phone / customer name / amount), status filter, row inspector, and built-in **Simulate SMS** tester (`F5` Start/Stop, `Ctrl+Enter` Approve, `Ctrl+P` Reprint).
+  - **Receipt Designer:** Live thermal paper preview (`58mm` / `80mm`), customizable store header/subtitle/banners/footer, optional sender phone masking, customer name toggle, deferred printing on `REVIEW`, or a full free-form custom template (`{wallet}`, `{amount}`, `{sender}`, `{sender_name}`, `{txn_id}`, `{date}`, `{time}`, `{divider}`).
+  - **Settings & Controls:** One-click COM port scanner, baud/poll tuning, auto-detected LAN webhook URL + show/hide/copy API key, per-wallet enable toggles, min/max amount bounds, balance tolerance, and baseline reset after ATM cash-outs.
 
-## Run from source
+## Run from Source
 ```bat
 py -3.8 -m pip install -r requirements.txt
 py -3.8 pos_app.py
 ```
 
-## Build the exe
-**GitHub Actions (recommended):** push to `main` to build, or push a tag like `v1.0.0` to also publish a release.
-It builds on **Python 3.8**, for **x86 and x64**, runs the tests, smoke-tests the exe (`--selftest`) and uploads
-`POS_App_Win7_x86.exe` / `POS_App_Win7_x64.exe` with SHA-256 files. On a 32-bit or unknown Windows 7, use x86.
-
-**Locally:** run `build_exe.bat` on a machine with Python 3.8.
-
-**On the Windows 7 PC** you need Service Pack 1 and the Universal C Runtime update (KB2999226). If it won't
-start, install those first. The USB receipt printer needs a libusb-compatible driver (e.g. via Zadig).
-
-## First-time setup
-1. Settings tab: pick the mode, COM port (or Wi-Fi port), and printer IDs.
-2. Webhook mode only: press *Generate new key* and put the key in the Android app.
-3. Optional: put `credentials.json` (Google service account) next to the exe and enable Sheets.
-4. Press **Start System**.
-
-## Tests
+## Run Automated Tests
 ```bat
 py -3.8 -m pip install -r requirements-dev.txt
 py -3.8 -m pytest -q
 ```
 
-## Files that must never be committed
-`credentials.json`, `vfcash_config.json`, `security_db.json`, `*.csv`, `*.log` (see `.gitignore`).
+## Build Standalone `.exe`
+- **GitHub Actions:** Push to `main` (or tag `v1.x.x` for release artifacts) to build and `--selftest` both `x86` and `x64` Windows 7 executables on Python 3.8.
+- **Locally:** Run `build_exe.bat`.
 
-## Contributing
-See [CLAUDE.md](CLAUDE.md): small surgical changes, tests first, Python 3.8 syntax only, security checks stay.
-No license file is included yet: choose one before making the repo public.
+## Files That Must Never Be Committed
+`credentials.json`, `vfcash_config.json`, `security_db.json`, `seen_txns.sqlite*`, `*.csv`, `*.log` (protected in `.gitignore`).

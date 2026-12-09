@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.EWalletsCompanion" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/pos_primary</item>
+        <item name="colorPrimaryVariant">@color/pos_header</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:statusBarColor">@color/pos_header</item>
+        <item name="android:windowBackground">@color/pos_bg_app</item>
+    </style>
+</resources>

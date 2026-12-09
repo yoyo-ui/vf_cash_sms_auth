@@ -1,41 +1,315 @@
-import tkinter as tk
-from tkinter import ttk, messagebox
-import threading
-import serial
-import time
-import re
-import os
-import sys
-import json
 import csv
-import stat
 import hmac
-import secrets
-import subprocess
-import socket
+import json
 import logging
-from logging.handlers import RotatingFileHandler
-from plyer import notification
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
 from datetime import datetime
-from escpos.printer import Usb
+from logging.handlers import RotatingFileHandler
+from tkinter import messagebox, ttk
+
 import gspread
+import serial
+try:
+    from escpos.printer import Usb
+except Exception as _escpos_import_err:
+    Usb = None
+    _ESCPOS_IMPORT_ERROR = _escpos_import_err
+else:
+    _ESCPOS_IMPORT_ERROR = None
+from flask import Flask, abort, request
 from oauth2client.service_account import ServiceAccountCredentials
-from flask import Flask, request, abort
+from plyer import notification
 from werkzeug.serving import make_server
 
+
 def mask_phone(phone):
-    # Masks phone number for logs
-    p = str(phone)
+    """Masks phone number for logs and optional customer receipts."""
+    p = str(phone or "")
     return p if len(p) < 6 else p[:3] + "****" + p[-4:]
 
+
 # ==========================================
-# 1. Logging setup
+# 1. Design Tokens (8pt Spacing + WCAG AA/AAA Contrast)
 # ==========================================
-logger = logging.getLogger("POS_System")
-logger.setLevel(logging.DEBUG)
+THEME = {
+    "bg_app": "#F4F6F9",
+    "bg_card": "#FFFFFF",
+    "bg_header": "#0F172A",
+    "fg_header": "#F8FAFC",
+    "fg_header_sub": "#CBD5E1",
+    "fg_primary": "#111827",
+    "fg_secondary": "#4B5563",
+    "border": "#D0D7DE",
+    "primary": "#1D4ED8",
+    "primary_active": "#1E40AF",
+    "success_fg": "#15803D",
+    "success_bg": "#DCFCE7",
+    "success_alt": "#ECFDF5",
+    "danger_fg": "#B91C1C",
+    "danger_bg": "#FEE2E2",
+    "warning_fg": "#B45309",
+    "warning_bg": "#FEF3C7",
+    "paper_desk": "#1E293B",
+    "paper_bg": "#FFFDF7",
+    "paper_fg": "#111827",
+}
+
+
+# ==========================================
+# 2. Logging & OS File Security Setup
+# ==========================================
+CONFIG_FILE = "vfcash_config.json"
+BACKUP_FILE = "vfcash_offline_backup.csv"
+SECURITY_DB_FILE = "security_db.json"
+SEEN_SQLITE_FILE = "seen_txns.sqlite"
+
+# True: an SMS with no balance figure is marked REVIEW (a forged message can't skip the balance check by omitting it).
+# Can also be controlled from Settings ("require_balance"), defaulting to True.
+REQUIRE_BALANCE = True
+
+# Canonical wallet aliases
+WALLET_ALIASES = {
+    "ORANGECASH": "ORANGE CASH",
+    "ETISALATCASH": "ETISALAT CASH",
+    "E-CASH": "ETISALAT CASH",
+    "E& MONEY": "ETISALAT CASH",
+    "E&MONEY": "ETISALAT CASH",
+    "WEPAY": "WE PAY",
+}
+
+CANONICAL_WALLETS = ("VF-CASH", "ORANGE CASH", "ETISALAT CASH", "WE PAY")
+
+DEFAULT_RECEIPT_TEMPLATE = (
+    "Wallet  : {wallet}\n"
+    "Amount  : {amount} EGP\n"
+    "Sender  : {sender}\n"
+    "Name    : {sender_name}\n"
+    "Trans ID: {txn_id}\n"
+    "Date    : {date} {time}"
+)
+
+_secured_files = set()
+
+# Digit & punctuation normalization table (Arabic-Indic + Eastern Arabic -> ASCII)
+_DIGIT_TRANSLATION = str.maketrans({
+    "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+    "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+    "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+    "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+    "٫": ".", "٬": ",", "،": ",", "؛": ";", "：": ":",
+})
+
+# Balance-inquiry replies ("Your current Vodafone Cash balance is 77.04 LE ...")
+BALANCE_RES = [
+    re.compile(r"balance\s+is\s*:?\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"(?:رصيدك|رصيد\s*محفظتك)(?:\s*الحالي)?[^\d]{0,40}([\d,]+(?:\.\d+)?)"),
+]
+VERIFY_SETTLE_MS = 10000      # wait this long after a balance reply before acting (a conflicting reply can still arrive)
+VERIFY_WINDOW_SEC = 180       # two different balances inside this window = conflict, nothing is approved
+VERIFY_MAX_AGE_SEC = 600      # ignore a balance reply whose own timestamp is older than this
+
+
+def normalize_sms_text(text):
+    """Normalizes Arabic-Indic digits, punctuation, and valid thousands commas (1,500.00 -> 1500.00)."""
+    if not isinstance(text, str):
+        return ""
+    s = text.translate(_DIGIT_TRANSLATION)
+    # Remove thousands separators only when grouped in 3 digits (preserves malformed '1.2.3' so validation rejects it)
+    while True:
+        nxt = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def decode_ucs2_hex(text):
+    """Decodes GSM modem UCS-2 (UTF-16BE) hex output if text is a valid UCS-2 hex payload.
+    Leaves normal ASCII/UTF-8 strings and plain decimal numbers untouched."""
+    if not isinstance(text, str):
+        return ""
+    stripped = text.strip()
+    if len(stripped) < 8 or len(stripped) % 4 != 0:
+        return text
+    if not re.fullmatch(r"[0-9A-Fa-f]+", stripped):
+        return text
+    try:
+        raw = bytes.fromhex(stripped)
+        decoded = raw.decode("utf-16-be")
+    except Exception:
+        return text
+    # Validate that every codepoint belongs to expected SMS ranges (ASCII/Latin/Arabic/punctuation), not CJK noise
+    valid_chars = 0
+    has_letter_or_space = False
+    for ch in decoded:
+        cp = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            valid_chars += 1
+        elif 0x20 <= cp <= 0x7E or 0x00A0 <= cp <= 0x024F or 0x0600 <= cp <= 0x06FF or 0x2000 <= cp <= 0x206F or 0xFE70 <= cp <= 0xFEFF:
+            valid_chars += 1
+            if ch == " " or ch.isalpha() or (0x0600 <= cp <= 0x06FF):
+                has_letter_or_space = True
+        else:
+            return text
+    if valid_chars == len(decoded) and has_letter_or_space:
+        return decoded
+    return text
+
+
+def sanitize_csv_cell(value):
+    """Prevents spreadsheet formula injection (=, +, -, @) while preserving numeric values and leading-zero phones."""
+    s = str(value if value is not None else "")
+    if not s:
+        return s
+    if s[0] in ("=", "+", "-", "@"):
+        try:
+            float(s)
+            return s
+        except ValueError:
+            return "'" + s
+    return s
+
+
+def parse_payment_sms(sms_text, allow_non_phone_deposits=True):
+    """Parses Egyptian e-wallet incoming payment SMS (Vodafone Cash, Orange Cash, Etisalat Cash, WE Pay).
+    Returns dict with keys: amount_str, balance_str, has_balance, sender_phone, sender_name, raw_txn, or None."""
+    clean = normalize_sms_text(sms_text)
+    if not clean:
+        return None
+
+    # 1. Amount: supports Arabic ('مبلغ 500.00 جنيه', 'بمبلغ 110') and English ('Amount 100', 'received 500.00 EGP')
+    amount_match = re.search(
+        r"(?:مبلغ|بمبلغ|Amount|received|added|deposited)\s*[:=]?\s*([\d\.]+)",
+        clean,
+        re.IGNORECASE,
+    )
+
+    # 2. Balance: supports 'رصيدك الحالي: 594.04 جنيه', 'رصيد محفظتك 1200', 'Balance 1100'
+    balance_match = re.search(
+        r"(?:رصيدك(?:\s*الحالي)?|رصيد\s*محفظتك(?:\s*الحالي)?|رصيد|Balance)\s*[:=]?\s*[^\d\r\n]{0,25}([\d\.]+)",
+        clean,
+        re.IGNORECASE,
+    )
+
+    # 3. Strip recipient's own wallet reference ('على رقم محفظتك 01055431933') before extracting sender phone
+    without_own_wallet = re.sub(
+        r"(?:على\s+)?رقم\s+محفظتك\s*[:=]?\s*(?:\+?20|0020)?0?\d{9,11}",
+        " ",
+        clean,
+        flags=re.IGNORECASE,
+    )
+
+    sender_phone = None
+    # Prefer Egyptian mobile pattern with optional +20 / 0020 country code
+    eg_phone = re.search(
+        r"(?:من\s+رقم|من|from)\s*[:=]?\s*(?:\+?20|0020)?(01[0125]\d{8}|1[0125]\d{8})(?!\d)",
+        without_own_wallet,
+        re.IGNORECASE,
+    )
+    if eg_phone:
+        digits = eg_phone.group(1)
+        sender_phone = digits if digits.startswith("0") else ("0" + digits)
+    else:
+        generic_phone = re.search(
+            r"(?:من\s+رقم|رقم|من|from)[^\d\r\n]{0,16}([0-9]{11})(?!\d)",
+            without_own_wallet,
+            re.IGNORECASE,
+        )
+        if generic_phone:
+            sender_phone = generic_phone.group(1)
+        elif allow_non_phone_deposits:
+            if re.search(r"(?:instapay|انستاباي|إنستاباي)", without_own_wallet, re.IGNORECASE):
+                sender_phone = "INSTAPAY"
+            elif re.search(r"(?:fawry|فوري)", without_own_wallet, re.IGNORECASE):
+                sender_phone = "FAWRY"
+            elif re.search(r"(?:\bATM\b|ماكينة|صراف)", without_own_wallet, re.IGNORECASE):
+                sender_phone = "ATM"
+
+    # 4. Registered sender name ('المسجل بإسم SAYED RAMDAN...' / 'المسجل باسم Hamada M Eissa Ali')
+    sender_name = ""
+    name_match = re.search(
+        r"(?:المسجل\s+ب[إأآا]سم|registered\s+(?:to|name|by))\s*[:=]?\s*(.+?)"
+        r"(?=\s+على\s+رقم|\s+بتاريخ|\s+تاريخ\s+العملية|\s+رصيدك|[;\r\n]|(?:\.\s)|$)",
+        clean,
+        re.IGNORECASE,
+    )
+    if name_match:
+        sender_name = re.sub(r"\s+", " ", name_match.group(1)).strip(" .;:-")
+
+    # 5. Transaction / Operation ID ('رقم العملية: 026608897651', 'Txn 111111111', 'Transaction ID: ...')
+    trans_match = re.search(
+        r"(?:رقم\s*العملية|رقم\s*المرجع|عملية\s*رقم|عملية|Transaction\s*ID|Transaction|Txn\s*ID|Txn|Trx\s*ID|Op(?:eration)?\s*ID|Ref(?:erence)?)"
+        r"[^\d\r\n]{0,15}(\d{6,20})",
+        clean,
+        re.IGNORECASE,
+    )
+
+    if not (amount_match and sender_phone and trans_match):
+        return None
+
+    return {
+        "amount_str": amount_match.group(1),
+        "balance_str": balance_match.group(1) if balance_match else None,
+        "has_balance": balance_match is not None,
+        "sender_phone": sender_phone,
+        "sender_name": sender_name,
+        "raw_txn": trans_match.group(1),
+    }
+
+
+def secure_file(filepath):
+    if not os.path.exists(filepath):
+        return
+    if filepath in _secured_files:   # icacls once per file per run
+        return
+    try:
+        username = os.environ.get("USERNAME")
+        if os.name == "nt" and username:
+            subprocess.run(
+                ["icacls", filepath, "/inheritance:r", "/grant", f"{username}:F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            _secured_files.add(filepath)
+    except Exception as e:
+        logger.error(f"Failed to secure {filepath}: {e}")
+
+
+def atomic_write_json(filepath, payload):
+    """Crash-safe JSON write via temp file + fsync + os.replace + Windows ACL re-application."""
+    tmp = filepath + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, filepath)
+        _secured_files.discard(filepath)
+        secure_file(filepath)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 class SecureRotatingFileHandler(RotatingFileHandler):
-    # RotatingFileHandler that re-applies the Windows ACL after every rollover (the new active log
-    # and the renamed backups are new files and would otherwise be readable by other users).
+    # RotatingFileHandler that re-applies the Windows ACL after every rollover
     def doRollover(self):
         super().doRollover()
         try:
@@ -46,81 +320,65 @@ class SecureRotatingFileHandler(RotatingFileHandler):
         except Exception:
             pass
 
-log_handler = SecureRotatingFileHandler("pos_system.log", maxBytes=5*1024*1024, backupCount=5, encoding='utf-8')
-log_formatter = logging.Formatter('%(asctime)s - %(levelname)s - [%(threadName)s] - %(message)s')
-log_handler.setFormatter(log_formatter)
-logger.addHandler(log_handler)
 
-werk_log = logging.getLogger('werkzeug')
+logger = logging.getLogger("POS_System")
+logger.setLevel(logging.DEBUG)
+if not logger.handlers:
+    log_handler = SecureRotatingFileHandler("pos_system.log", maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
+    log_formatter = logging.Formatter("%(asctime)s - %(levelname)s - [%(threadName)s] - %(message)s")
+    log_handler.setFormatter(log_formatter)
+    logger.addHandler(log_handler)
+
+werk_log = logging.getLogger("werkzeug")
 werk_log.setLevel(logging.ERROR)
 
-logger.info("=== System Started (Phase 2) ===")
+logger.info("=== System Started (Phase 3 - Enhanced Edition) ===")
 
-# ==========================================
-CONFIG_FILE = "vfcash_config.json"
-BACKUP_FILE = "vfcash_offline_backup.csv"
-SECURITY_DB_FILE = "security_db.json"
-# True: an SMS with no balance figure is marked REVIEW (a forged message can't skip the balance check by omitting it).
-# Set to False only if one of your wallets really sends SMS without a balance.
-REQUIRE_BALANCE = True
-# Different SMS sender names that are really the same wallet
-WALLET_ALIASES = {"ORANGECASH": "ORANGE CASH", "ETISALATCASH": "ETISALAT CASH", "E-CASH": "ETISALAT CASH", "WEPAY": "WE PAY"}
-_secured_files = set()
-# Balance-inquiry replies ("Your current Vodafone Cash balance is 77.04 LE ...")
-BALANCE_RES = [
-    re.compile(r"balance\s+is\s*:?\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
-    re.compile(r"(?:رصيدك|رصيد\s*محفظتك)(?:\s*الحالي)?[^\d]{0,40}([\d,]+(?:\.\d+)?)"),
-]
-VERIFY_SETTLE_MS = 10000      # wait this long after a balance reply before acting (a conflicting reply can still arrive)
-VERIFY_WINDOW_SEC = 180       # two different balances inside this window = conflict, nothing is approved
-VERIFY_MAX_AGE_SEC = 600      # ignore a balance reply whose own timestamp is older than this
-# ==========================================
+secure_file("pos_system.log")
+secure_file("credentials.json")
+
 
 def get_single_instance_lock():
     global instance_lock
     instance_lock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        instance_lock.bind(('127.0.0.1', 47582))
+        instance_lock.bind(("127.0.0.1", 47582))
         return True
     except socket.error:
         return False
 
-def secure_file(filepath):
-    if not os.path.exists(filepath): return
-    if filepath in _secured_files:   # icacls once per file per run
-        return
-    try:
-        username = os.environ.get("USERNAME")
-        if os.name == 'nt' and username:
-            subprocess.run(
-                ["icacls", filepath, "/inheritance:r", "/grant", f"{username}:F"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            _secured_files.add(filepath)
-    except Exception as e:
-        logger.error(f"Failed to secure {filepath}: {e}")
 
-# Lock down the sensitive files at start-up (Windows ACL)
-secure_file("pos_system.log")
-secure_file("credentials.json")
+def detect_lan_ip():
+    """Detects primary local Wi-Fi/LAN IP address without sending external packets."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+    except Exception:
+        ip = "127.0.0.1"
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return ip
+
 
 class EWalletsPOSApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("All-Wallets POS - Elite Edition (Win 7)")
-        self.root.geometry("1000x700")
-        
-        style = ttk.Style()
-        style.theme_use('clam')
-        style.configure("Treeview.Heading", font=('Arial', 11, 'bold'), background="#d3d3d3")
-        style.configure("Treeview", font=('Arial', 10), rowheight=30)
-        style.configure("TButton", font=('Arial', 11, 'bold'), padding=6)
-        style.configure("TLabel", font=('Arial', 10))
-        style.configure("Header.TLabel", font=('Arial', 14, 'bold'), foreground="#2c3e50")
+        self.root.title("E-Wallets Unified POS (Windows 7-11)")
+        self.root.geometry("1120x760")
+        self.root.minsize(940, 640)
+        try:
+            self.root.configure(bg=THEME["bg_app"])
+        except Exception:
+            pass
+
+        self._configure_styles()
 
         self.is_running = False
-        self.state_lock = threading.RLock()   # guards security_db / sheets_queue (webhook threads + sheets worker)
+        self.state_lock = threading.RLock()   # guards security_db / sheets_queue / ip_bans / sqlite
         self.stop_event = threading.Event()
         self.http_server = None
         self.worker = None
@@ -128,106 +386,278 @@ class EWalletsPOSApp:
         self.recent_balance_msgs = []     # (timestamp, wallet, balance) of balance replies seen lately
         self.verify_armed_until = 0.0
         self.flask_app = Flask(__name__)
-        
+
         self.ip_bans = {}
         self.ip_attempts = {}
-        
-        # New State variables for Phase 2
+
         self.daily_totals = {}
         self.current_date_str = datetime.now().strftime("%Y-%m-%d")
         self.sheets_queue = []
         self.sheets_worker_running = False
+        self._cached_sheet = None
+        self._cached_sheet_name = None
 
         self.setup_flask_routes()
         self.load_settings()
         self.load_security_db()
-        
+        self._init_seen_sqlite()
+
+        self._build_top_header()
+
         self.notebook = ttk.Notebook(root)
-        self.notebook.pack(fill='both', expand=True, padx=10, pady=10)
+        self.notebook.pack(fill="both", expand=True, padx=16, pady=(8, 16))
 
-        self.tab_dashboard = ttk.Frame(self.notebook)
-        self.tab_settings = ttk.Frame(self.notebook)
+        self.tab_dashboard = ttk.Frame(self.notebook, style="App.TFrame")
+        self.tab_receipt = ttk.Frame(self.notebook, style="App.TFrame")
+        self.tab_settings = ttk.Frame(self.notebook, style="App.TFrame")
 
-        self.notebook.add(self.tab_dashboard, text=' 📊 Dashboard ')
-        self.notebook.add(self.tab_settings, text=' ⚙️ Settings ')
+        self.notebook.add(self.tab_dashboard, text="  Dashboard  ")
+        self.notebook.add(self.tab_receipt, text="  Receipt Designer  ")
+        self.notebook.add(self.tab_settings, text="  Settings & Controls  ")
 
         self.build_dashboard()
+        self.build_receipt_designer()
         self.build_settings()
         self.load_history_to_dashboard()
-        
+
+        self._bind_shortcuts()
         self.check_security_warnings()
-        
+
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-        
+
         # Start background Sheets Queue Worker
         self.start_sheets_worker()
         self.root.after(60000, self.daily_tick)
 
+    def _configure_styles(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("App.TFrame", background=THEME["bg_app"])
+        style.configure("Card.TFrame", background=THEME["bg_card"], relief="solid", borderwidth=1)
+        style.configure("TFrame", background=THEME["bg_app"])
+        style.configure("TLabelframe", background=THEME["bg_card"], borderwidth=1, relief="solid")
+        style.configure("TLabelframe.Label", background=THEME["bg_card"], foreground=THEME["fg_primary"], font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook", background=THEME["bg_app"], borderwidth=0)
+        style.configure("TNotebook.Tab", font=("Segoe UI", 10, "bold"), padding=(16, 8))
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", THEME["bg_card"]), ("!selected", "#E2E8F0")],
+            foreground=[("selected", THEME["primary"]), ("!selected", THEME["fg_secondary"])],
+        )
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"), background="#E2E8F0", foreground=THEME["fg_primary"], padding=(8, 6))
+        style.configure("Treeview", font=("Segoe UI", 10), rowheight=32, background=THEME["bg_card"], fieldbackground=THEME["bg_card"], foreground=THEME["fg_primary"])
+        style.map("Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", "#1E3A8A")])
+
+        style.configure("TButton", font=("Segoe UI", 10, "bold"), padding=(12, 7))
+        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(16, 8), background=THEME["primary"], foreground="#FFFFFF")
+        style.map(
+            "Primary.TButton",
+            background=[("active", THEME["primary_active"]), ("disabled", "#94A3B8")],
+            foreground=[("disabled", "#F1F5F9")],
+        )
+        style.configure("Success.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 8), background=THEME["success_fg"], foreground="#FFFFFF")
+        style.map("Success.TButton", background=[("active", "#166534"), ("disabled", "#94A3B8")])
+        style.configure("Danger.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 8), background=THEME["danger_fg"], foreground="#FFFFFF")
+        style.map("Danger.TButton", background=[("active", "#991B1B"), ("disabled", "#94A3B8")])
+
+        style.configure("TLabel", font=("Segoe UI", 10), background=THEME["bg_app"], foreground=THEME["fg_primary"])
+        style.configure("Card.TLabel", font=("Segoe UI", 10), background=THEME["bg_card"], foreground=THEME["fg_primary"])
+        style.configure("Muted.TLabel", font=("Segoe UI", 9), background=THEME["bg_card"], foreground=THEME["fg_secondary"])
+        style.configure("Header.TLabel", font=("Segoe UI", 14, "bold"), background=THEME["bg_app"], foreground=THEME["fg_primary"])
+        style.configure("TCheckbutton", font=("Segoe UI", 10), background=THEME["bg_card"], foreground=THEME["fg_primary"])
+        style.configure("TRadiobutton", font=("Segoe UI", 10), background=THEME["bg_card"], foreground=THEME["fg_primary"])
+
+    def _build_top_header(self):
+        header = tk.Frame(self.root, bg=THEME["bg_header"], padx=20, pady=12)
+        header.pack(fill="x")
+
+        left = tk.Frame(header, bg=THEME["bg_header"])
+        left.pack(side="left")
+        tk.Label(
+            left,
+            text="E-Wallets Unified POS",
+            font=("Segoe UI", 15, "bold"),
+            bg=THEME["bg_header"],
+            fg=THEME["fg_header"],
+        ).pack(anchor="w")
+        tk.Label(
+            left,
+            text="Vodafone Cash  •  Orange Cash  •  Etisalat Cash  •  WE Pay",
+            font=("Segoe UI", 9),
+            bg=THEME["bg_header"],
+            fg=THEME["fg_header_sub"],
+        ).pack(anchor="w")
+
+        right = tk.Frame(header, bg=THEME["bg_header"])
+        right.pack(side="right")
+        self.status_label = tk.Label(
+            right,
+            text="● STOPPED",
+            font=("Segoe UI", 11, "bold"),
+            bg="#FEE2E2",
+            fg=THEME["danger_fg"],
+            padx=14,
+            pady=6,
+        )
+        self.status_label.pack(side="right")
+
+    def _bind_shortcuts(self):
+        try:
+            self.root.bind("<F5>", lambda e: self.stop_system_ui() if self.is_running else self.start_system())
+            self.root.bind("<Control-p>", lambda e: self.reprint_selected())
+            self.root.bind("<Control-Return>", lambda e: self.approve_selected())
+        except Exception:
+            pass
+
     def on_closing(self):
         logger.info("Closing system...")
         self.is_running = False
+        self.stop_event.set()
         self.sheets_worker_running = False
+        srv, self.http_server = self.http_server, None
+        if srv is not None:
+            try:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+            except Exception:
+                pass
         self.root.destroy()
 
     def check_security_warnings(self):
         if self.settings.get("api_key") == "123456789":
             logger.warning("Default API key in use!")
-            messagebox.showwarning("Security Warning", "You are using the default API key (123456789).\nGenerate a new one from Settings.")
+            messagebox.showwarning(
+                "Security Warning",
+                "You are using the default API key (123456789).\nGenerate a new one from Settings & Controls.",
+            )
 
-    def load_settings(self):
-        default_key = secrets.token_hex(16)
-        default_settings = {
+    # ==========================================
+    # 3. Settings & Durable Persistence
+    # ==========================================
+    @staticmethod
+    def default_settings_dict(api_key=None):
+        return {
             "mode": "serial",
             "com_port": "COM3",
+            "serial_baud": "9600",
+            "serial_poll_sec": "3",
+            "delete_sim_sms": True,
             "flask_port": "5000",
-            "api_key": default_key,
-            "sheets_enabled": False,
-            "sheet_name": "VFCash_Log",
-            "printer_vid": "04b8",
-            "printer_pid": "0202",
+            "api_key": api_key or secrets.token_hex(16),
+            "webhook_max_attempts": "5",
+            "webhook_ban_minutes": "5",
+            "enabled_wallets": list(CANONICAL_WALLETS),
+            "extra_senders": "",
+            "allow_non_phone_deposits": True,
+            "require_balance": True,
+            "balance_tolerance": "0.10",
+            "min_amount": "0.01",
             "max_amount": "200000",
             "auto_approve_enabled": True,
             "auto_approve_max": "1000",
             "balance_verify_enabled": True,
-            "verify_require_arm": False
+            "verify_require_arm": False,
+            "arm_duration_sec": "180",
+            "notifications_enabled": True,
+            "sheets_enabled": False,
+            "sheet_name": "VFCash_Log",
+            "printer_vid": "04b8",
+            "printer_pid": "0202",
+            # Editable receipt settings
+            "auto_print_enabled": True,
+            "print_on_review": True,
+            "receipt_width": "32",
+            "receipt_copies": "1",
+            "receipt_cut": True,
+            "receipt_shop_name": "E-WALLET PAYMENT",
+            "receipt_subtitle": "",
+            "receipt_paid_banner": "--- PAID ---",
+            "receipt_review_banner": "--- NEEDS REVIEW ---\nCHECK APP BALANCE",
+            "receipt_footer": "",
+            "receipt_show_wallet": True,
+            "receipt_show_amount": True,
+            "receipt_show_sender": True,
+            "receipt_mask_sender": False,
+            "receipt_show_sender_name": True,
+            "receipt_show_txn": True,
+            "receipt_show_datetime": True,
+            "receipt_use_custom_template": False,
+            "receipt_custom_template": DEFAULT_RECEIPT_TEMPLATE,
         }
-        
+
+    def load_settings(self):
+        defaults = self.default_settings_dict()
         if os.path.exists(CONFIG_FILE):
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
-                    self.settings = {**default_settings, **loaded}
+                if isinstance(loaded, dict):
+                    self.settings = {**defaults, **loaded}
+                else:
+                    self.settings = defaults
                 logger.info("Settings loaded.")
             except Exception as e:
                 logger.error(f"Error reading settings: {e}", exc_info=True)
-                self.settings = default_settings
+                self.settings = defaults
         else:
-            self.settings = default_settings
+            self.settings = defaults
 
-    def save_settings(self):
-        self.settings = {
-            "mode": self.mode_var.get(),
-            "com_port": self.com_entry.get().strip().upper(),
-            "flask_port": self.port_entry.get().strip(),
-            "api_key": self.api_key_entry.get().strip(),
-            "sheets_enabled": self.sheets_enabled_var.get(),
-            "sheet_name": self.sheet_name_entry.get().strip(),
-            "printer_vid": self.printer_vid_entry.get().strip(),
-            "printer_pid": self.printer_pid_entry.get().strip(),
-            "max_amount": self.max_amount_entry.get().strip(),
-            "auto_approve_enabled": self.auto_enabled_var.get(),
-            "auto_approve_max": self.auto_max_entry.get().strip(),
-            "balance_verify_enabled": self.verify_enabled_var.get(),
-            "verify_require_arm": self.verify_arm_var.get()
-        }
+    def _init_seen_sqlite(self):
+        """Creates a durable SQLite table for unlimited historical transaction ID replay protection."""
+        with self.state_lock:
+            try:
+                conn = sqlite3.connect(SEEN_SQLITE_FILE)
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS seen_txns ("
+                        "txn_id TEXT PRIMARY KEY, "
+                        "created_at TEXT NOT NULL)"
+                    )
+                    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    existing = self.security_db.get("processed_ids", [])
+                    if existing:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO seen_txns (txn_id, created_at) VALUES (?, ?)",
+                            [(str(tid), now_iso) for tid in existing],
+                        )
+                    conn.commit()
+                finally:
+                    conn.close()
+                secure_file(SEEN_SQLITE_FILE)
+            except Exception as e:
+                logger.error(f"SQLite replay ledger init error: {e}")
+
+    def _has_seen_txn_durable(self, unique_txn_id):
+        if unique_txn_id in self.security_db["processed_ids"]:
+            return True
+        if not os.path.exists(SEEN_SQLITE_FILE):
+            return False
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f)
-            secure_file(CONFIG_FILE)
-            logger.info("Settings saved and secured.")
-            messagebox.showinfo("Done", "Settings saved successfully.")
+            conn = sqlite3.connect(SEEN_SQLITE_FILE)
+            try:
+                cur = conn.execute("SELECT 1 FROM seen_txns WHERE txn_id = ? LIMIT 1", (unique_txn_id,))
+                return cur.fetchone() is not None
+            finally:
+                conn.close()
+        except Exception:
+            return False
+
+    def _record_seen_txn_durable(self, unique_txn_id):
+        if unique_txn_id not in self.security_db["processed_ids"]:
+            self.security_db["processed_ids"].append(unique_txn_id)
+        try:
+            if os.path.exists(SEEN_SQLITE_FILE):
+                conn = sqlite3.connect(SEEN_SQLITE_FILE)
+                try:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO seen_txns (txn_id, created_at) VALUES (?, ?)",
+                        (unique_txn_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
         except Exception as e:
-            logger.error(f"Error saving settings: {e}", exc_info=True)
+            logger.error(f"SQLite record error: {e}")
 
     def load_security_db(self):
         if os.path.exists(SECURITY_DB_FILE):
@@ -239,25 +669,23 @@ class EWalletsPOSApp:
                 self.security_db = {"last_balance": None, "processed_ids": [], "pending_sheets": []}
         else:
             self.security_db = {"last_balance": None, "processed_ids": [], "pending_sheets": []}
-            
+
         self.security_db.setdefault("processed_ids", [])
         if not isinstance(self.security_db.get("balances"), dict):
-            self.security_db["balances"] = {}   # one balance per wallet
+            self.security_db["balances"] = {}
         if not isinstance(self.security_db.get("pending_balances"), dict):
-            self.security_db["pending_balances"] = {}   # txn_id -> {"wallet","balance","seq"} waiting for cashier approval
+            self.security_db["pending_balances"] = {}
         if not isinstance(self.security_db.get("balance_seq"), dict):
-            self.security_db["balance_seq"] = {}        # wallet -> seq of the txn that set its current baseline
+            self.security_db["balance_seq"] = {}
         if not isinstance(self.security_db.get("seq"), int):
             self.security_db["seq"] = 0
         self.security_db.pop("last_balance", None)
         self._migrate_db()
         if not isinstance(self.security_db.get("pending_sheets"), list):
             self.security_db["pending_sheets"] = []
-        # Load pending sheets queue from DB
         self.sheets_queue = self.security_db["pending_sheets"]
 
     def _migrate_db(self):
-        # Accept security_db.json written by older editions (float balances, or {'val','seq'} records).
         try:
             db = self.security_db
             bal, seqs = db["balances"], db["balance_seq"]
@@ -266,16 +694,19 @@ class EWalletsPOSApp:
                     bal[w] = float(v.get("val", v.get("balance", 0)))
                     seqs[w] = int(v.get("seq", 0))
                 else:
-                    try: bal[w] = float(v)
-                    except (TypeError, ValueError): del bal[w]
+                    try:
+                        bal[w] = float(v)
+                    except (TypeError, ValueError):
+                        del bal[w]
             pend = db["pending_balances"]
             for k, v in list(pend.items()):
                 wallet = k.rsplit("_", 1)[0]
                 if isinstance(v, dict):
                     val = v.get("balance", v.get("val"))
                     if val is None:
-                        del pend[k]; continue
-                    pend[k] = {"wallet": wallet, "balance": float(val), "seq": int(v.get("seq", 0))}
+                        del pend[k]
+                        continue
+                    pend[k] = dict(v, wallet=wallet, balance=float(val), seq=int(v.get("seq", 0)))
                 else:
                     pend[k] = {"wallet": wallet, "balance": float(v), "seq": 0}
             if isinstance(db.get("txn_counter"), int):
@@ -285,24 +716,23 @@ class EWalletsPOSApp:
 
     def save_security_db(self):
         with self.state_lock:
-            self.security_db["processed_ids"] = self.security_db["processed_ids"][-1000:]
+            self.security_db["processed_ids"] = self.security_db["processed_ids"][-5000:]
             self.security_db["pending_sheets"] = self.sheets_queue
             try:
-                with open(SECURITY_DB_FILE, "w", encoding="utf-8") as f:
-                    json.dump(self.security_db, f)
-                secure_file(SECURITY_DB_FILE)
+                atomic_write_json(SECURITY_DB_FILE, self.security_db)
             except Exception as e:
                 logger.error(f"Error saving DB: {e}", exc_info=True)
 
     def save_offline_backup(self, data_list):
-        with self.state_lock:     # the approval rewrite of this file must not interleave with an append
+        with self.state_lock:
             file_exists = os.path.isfile(BACKUP_FILE)
+            safe_row = [sanitize_csv_cell(x) for x in data_list]
             try:
-                with open(BACKUP_FILE, "a", encoding="utf-8-sig", newline='') as f:
+                with open(BACKUP_FILE, "a", encoding="utf-8-sig", newline="") as f:
                     writer = csv.writer(f)
                     if not file_exists:
-                        writer.writerow(["Date", "Time", "Wallet", "Txn", "Amount", "Sender", "Status"])
-                    writer.writerow(data_list)
+                        writer.writerow(["Date", "Time", "Wallet", "Txn", "Amount", "Sender", "Status", "SenderName"])
+                    writer.writerow(safe_row)
                 secure_file(BACKUP_FILE)
                 logger.info(f"Saved local backup: {data_list[3]}")
             except Exception as e:
@@ -314,237 +744,1223 @@ class EWalletsPOSApp:
         return "REVIEW" in s and "APPROVED" not in s
 
     def update_csv_status(self, txn_id, new_status):
-        # Rewrite the status of one row atomically. Returns True only if the file really changed.
         with self.state_lock:
-            if not os.path.exists(BACKUP_FILE): return False
+            if not os.path.exists(BACKUP_FILE):
+                return False
             tmp = BACKUP_FILE + ".tmp"
             try:
                 rows, found = [], False
-                with open(BACKUP_FILE, "r", encoding="utf-8-sig", newline='') as f:
+                with open(BACKUP_FILE, "r", encoding="utf-8-sig", newline="") as f:
                     for row in csv.reader(f):
                         if len(row) >= 6 and row[3] == txn_id:
-                            if len(row) > 6: row[6] = new_status
-                            else: row.append(new_status)
+                            if len(row) > 6:
+                                row[6] = sanitize_csv_cell(new_status)
+                            else:
+                                row.append(sanitize_csv_cell(new_status))
                             found = True
                         rows.append(row)
-                if not found: return False
-                with open(tmp, "w", encoding="utf-8-sig", newline='') as f:
+                if not found:
+                    return False
+                with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
                     csv.writer(f).writerows(rows)
                 os.replace(tmp, BACKUP_FILE)
-                _secured_files.discard(BACKUP_FILE)   # the replaced file has a fresh ACL
+                _secured_files.discard(BACKUP_FILE)
                 secure_file(BACKUP_FILE)
                 return True
             except Exception as e:
                 logger.error(f"Failed to update CSV status for {txn_id}: {e}", exc_info=True)
-                try: os.remove(tmp)
-                except Exception: pass
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
                 return False
 
+    # ==========================================
+    # 4. Tab 1: Dashboard (UI / UX)
+    # ==========================================
     def build_dashboard(self):
-        top_frame = ttk.Frame(self.tab_dashboard)
-        top_frame.pack(fill='x', pady=10, padx=10)
+        # Top KPI Summary Strip
+        kpi_row = ttk.Frame(self.tab_dashboard, style="App.TFrame")
+        kpi_row.pack(fill="x", padx=16, pady=(16, 8))
 
-        self.status_label = ttk.Label(top_frame, text="STOPPED", font=('Arial', 14, 'bold'), foreground="red")
-        self.status_label.pack(side='left')
-
-        # Totals Frame
-        self.totals_frame = ttk.Frame(top_frame)
-        self.totals_frame.pack(side='right')
-        
+        # Hero Totals & Review Badge Card
+        self.totals_frame = tk.Frame(kpi_row, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"], padx=16, pady=12)
+        self.totals_frame.pack(fill="x")
         self.update_totals_display()
 
-        # Added filter bar
-        filter_frame = ttk.Frame(self.tab_dashboard)
-        filter_frame.pack(fill='x', padx=10, pady=5)
-        ttk.Label(filter_frame, text="Filter by Wallet:").pack(side='left', padx=5)
+        # Filter & Instant Search Bar
+        filter_card = tk.Frame(self.tab_dashboard, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"], padx=12, pady=8)
+        filter_card.pack(fill="x", padx=16, pady=8)
+
+        tk.Label(filter_card, text="Wallet:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(side="left", padx=(0, 4))
         self.filter_var = tk.StringVar(value="All")
         wallets = ["All", "VF-CASH", "ORANGE CASH", "ETISALAT CASH", "WE PAY"]
-        filter_combo = ttk.Combobox(filter_frame, textvariable=self.filter_var, values=wallets, state="readonly", width=15)
-        filter_combo.pack(side='left', padx=5)
+        filter_combo = ttk.Combobox(filter_card, textvariable=self.filter_var, values=wallets, state="readonly", width=15)
+        filter_combo.pack(side="left", padx=(0, 12))
         filter_combo.bind("<<ComboboxSelected>>", self.apply_filter)
-        self.verify_label = ttk.Label(filter_frame, text="", foreground="gray")
-        self.verify_label.pack(side='right', padx=5)
 
-        columns = ("date", "time", "wallet", "txn_id", "amount", "sender", "status")
-        self.tree = ttk.Treeview(self.tab_dashboard, columns=columns, show='headings', height=12)
-        
-        self.tree.heading("date", text="Date")
-        self.tree.heading("time", text="Time")
-        self.tree.heading("wallet", text="Wallet")
-        self.tree.heading("txn_id", text="Txn ID")
-        self.tree.heading("amount", text="Amount")
-        self.tree.heading("sender", text="Sender")
-        self.tree.heading("status", text="Status")
+        tk.Label(filter_card, text="Status:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(side="left", padx=(0, 4))
+        self.status_filter_var = tk.StringVar(value="All Statuses")
+        status_combo = ttk.Combobox(
+            filter_card,
+            textvariable=self.status_filter_var,
+            values=["All Statuses", "Needs Review Only", "Verified / OK Only"],
+            state="readonly",
+            width=18,
+        )
+        status_combo.pack(side="left", padx=(0, 12))
+        status_combo.bind("<<ComboboxSelected>>", self.apply_filter)
 
-        self.tree.column("date", width=90, anchor='center')
-        self.tree.column("time", width=90, anchor='center')
-        self.tree.column("wallet", width=100, anchor='center')
-        self.tree.column("txn_id", width=140, anchor='center')
-        self.tree.column("amount", width=90, anchor='center')
-        self.tree.column("sender", width=120, anchor='center')
-        self.tree.column("status", width=120, anchor='center')
-        
-        self.tree.tag_configure('ok', background='#e8f5e9')
-        self.tree.tag_configure('review', background='#ffebee')
+        tk.Label(filter_card, text="Search:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(side="left", padx=(0, 4))
+        self.search_var = tk.StringVar(value="")
+        search_entry = ttk.Entry(filter_card, textvariable=self.search_var, width=26)
+        search_entry.pack(side="left", padx=(0, 6))
+        search_entry.bind("<KeyRelease>", self.apply_filter)
+        ttk.Button(filter_card, text="Clear", command=self._clear_filters).pack(side="left", padx=(0, 8))
 
-        self.tree.pack(fill='both', expand=True, padx=10, pady=5)
+        self.verify_label = ttk.Label(filter_card, text="", style="Muted.TLabel")
+        self.verify_label.pack(side="right", padx=6)
 
-        btn_frame = ttk.Frame(self.tab_dashboard)
-        btn_frame.pack(pady=15)
-        
-        self.start_btn = ttk.Button(btn_frame, text="Start System", command=self.start_system)
-        self.start_btn.pack(side='left', padx=10, ipadx=10, ipady=10)
+        # Table Container with Scrollbar & Empty-State Banner
+        table_wrap = tk.Frame(self.tab_dashboard, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"])
+        table_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 8))
 
-        self.stop_btn = ttk.Button(btn_frame, text="Stop", command=self.stop_system_ui, state="disabled")
-        self.stop_btn.pack(side='left', padx=10, ipadx=10, ipady=10)
-        
-        self.approve_btn = ttk.Button(btn_frame, text="Approve Selected", command=self.approve_selected)
-        self.approve_btn.pack(side='left', padx=10, ipadx=10, ipady=10)
-        
-        self.reprint_btn = ttk.Button(btn_frame, text="Reprint Selected", command=self.reprint_selected)
-        self.reprint_btn.pack(side='left', padx=10, ipadx=10, ipady=10)
-        
-        self.arm_btn = ttk.Button(btn_frame, text="Expect balance check (3 min)", command=self.arm_verify)
-        self.arm_btn.pack(side='left', padx=10, ipadx=10, ipady=10)
+        self.empty_state_label = tk.Label(
+            table_wrap,
+            text="No transactions recorded yet. Press 'Start System (F5)' or use 'Simulate SMS' to test a sample payment.",
+            font=("Segoe UI", 10),
+            bg="#F8FAFC",
+            fg=THEME["fg_secondary"],
+            pady=8,
+        )
+        self.empty_state_label.pack(fill="x")
+
+        # Keep indices 0..6 identical to CSV & tests (status=6, sender_name=7), while displaying Customer Name next to Sender
+        columns = ("date", "time", "wallet", "txn_id", "amount", "sender", "status", "sender_name")
+        display_cols = ("date", "time", "wallet", "txn_id", "amount", "sender", "sender_name", "status")
+        self.tree = ttk.Treeview(table_wrap, columns=columns, displaycolumns=display_cols, show="headings", height=11)
+
+        headings = {
+            "date": ("Date", 90, "center"),
+            "time": ("Time", 78, "center"),
+            "wallet": ("Wallet", 105, "center"),
+            "txn_id": ("Transaction ID", 155, "center"),
+            "amount": ("Amount (EGP)", 105, "e"),
+            "sender": ("Sender Phone", 115, "center"),
+            "sender_name": ("Customer Name", 185, "w"),
+            "status": ("Status", 175, "center"),
+        }
+        for col, (label, width, anchor) in headings.items():
+            self.tree.heading(col, text=label)
+            self.tree.column(col, width=width, anchor=anchor)
+
+        self.tree.tag_configure("ok", background=THEME["success_bg"], foreground="#14532D")
+        self.tree.tag_configure("ok_alt", background=THEME["success_alt"], foreground="#14532D")
+        self.tree.tag_configure("review", background=THEME["danger_bg"], foreground="#7F1D1D")
+
+        tree_scroll = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        # Selected Transaction Inspector Bar
+        inspector = tk.Frame(self.tab_dashboard, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"], padx=12, pady=8)
+        inspector.pack(fill="x", padx=16, pady=(0, 8))
+        self.inspector_label = tk.Label(
+            inspector,
+            text="Select any transaction row to inspect full details, approve a flagged payment, or reprint its receipt.",
+            font=("Segoe UI", 9),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+            anchor="w",
+        )
+        self.inspector_label.pack(side="left", fill="x", expand=True)
+        ttk.Button(inspector, text="Copy Txn ID", command=self.copy_selected_txn_id).pack(side="right", padx=(8, 0))
+
+        # Action Toolbar
+        btn_frame = ttk.Frame(self.tab_dashboard, style="App.TFrame")
+        btn_frame.pack(fill="x", padx=16, pady=(0, 8))
+
+        self.start_btn = ttk.Button(btn_frame, text="▶ Start System (F5)", style="Primary.TButton", command=self.start_system)
+        self.start_btn.pack(side="left", padx=(0, 8))
+
+        self.stop_btn = ttk.Button(btn_frame, text="■ Stop", style="Danger.TButton", command=self.stop_system_ui, state="disabled")
+        self.stop_btn.pack(side="left", padx=(0, 16))
+
+        self.approve_btn = ttk.Button(btn_frame, text="✓ Approve Selected", style="Success.TButton", command=self.approve_selected)
+        self.approve_btn.pack(side="left", padx=(0, 8))
+
+        self.reprint_btn = ttk.Button(btn_frame, text="🖨 Reprint Receipt", command=self.reprint_selected)
+        self.reprint_btn.pack(side="left", padx=(0, 8))
+
+        self.arm_btn = ttk.Button(btn_frame, text="⏱ Expect Balance Check", command=self.arm_verify)
+        self.arm_btn.pack(side="left", padx=(0, 8))
+
+        ttk.Button(btn_frame, text="🧪 Simulate SMS", command=self.open_simulate_sms_dialog).pack(side="right")
+
+    def _clear_filters(self):
+        self.filter_var.set("All")
+        if hasattr(self, "status_filter_var"):
+            self.status_filter_var.set("All Statuses")
+        if hasattr(self, "search_var"):
+            self.search_var.set("")
+        self.apply_filter()
+
+    def _row_matches_filters(self, row):
+        if len(row) < 6:
+            return False
+        selected_wallet = self.filter_var.get().upper() if hasattr(self, "filter_var") else "ALL"
+        wallet = str(row[2]).upper()
+        if selected_wallet != "ALL" and selected_wallet not in wallet:
+            return False
+
+        status = str(row[6]) if len(row) > 6 else "OK"
+        needs_rev = self._needs_review(status)
+        status_mode = self.status_filter_var.get() if hasattr(self, "status_filter_var") else "All Statuses"
+        if status_mode == "Needs Review Only" and not needs_rev:
+            return False
+        if status_mode == "Verified / OK Only" and needs_rev:
+            return False
+
+        query = self.search_var.get().strip().lower() if hasattr(self, "search_var") else ""
+        if query:
+            haystack = " ".join(str(x) for x in row).lower()
+            if query not in haystack:
+                return False
+        return True
 
     def _insert_row(self, values, tag):
-        iid = self.tree.insert("", 0, values=values, tags=(tag,))
+        padded = list(values)
+        while len(padded) < 8:
+            padded.append("OK" if len(padded) == 6 else "")
+        actual_tag = tag
+        if tag == "ok" and len(self.rows_by_iid) % 2 == 1:
+            actual_tag = "ok_alt"
+        iid = self.tree.insert("", 0, values=padded[:8], tags=(actual_tag,))
         # Treeview hands numbers back as ints (sender 0100... loses its leading zero), so keep the real strings
-        self.rows_by_iid[iid] = tuple(str(v) for v in values)
+        self.rows_by_iid[iid] = tuple(str(v) for v in padded[:8])
+        self._refresh_empty_state()
+
+    def _refresh_empty_state(self):
+        lbl = getattr(self, "empty_state_label", None)
+        if lbl is None:
+            return
+        try:
+            if self.rows_by_iid:
+                lbl.pack_forget()
+            else:
+                lbl.pack(fill="x", before=self.tree)
+        except Exception:
+            pass
+
+    def _on_tree_select(self, event=None):
+        lbl = getattr(self, "inspector_label", None)
+        if lbl is None:
+            return
+        sel = self.tree.selection()
+        if not sel:
+            lbl.config(text="Select any transaction row to inspect full details, approve a flagged payment, or reprint its receipt.")
+            return
+        row = self.rows_by_iid.get(sel[0])
+        if not row:
+            return
+        padded = list(row) + [""] * (8 - len(row))
+        date, time_str, wallet, txn_id, amount, sender, status, s_name = padded[:8]
+        cust = f"  |  Name: {s_name}" if s_name else ""
+        action_hint = "  -> Action: Verify wallet app balance, then press 'Approve Selected'." if self._needs_review(status) else "  -> Verified payment."
+        lbl.config(
+            text=f"[{wallet}] {amount} EGP from {sender}{cust}  |  Txn: {txn_id}  |  {status}{action_hint}",
+            fg=THEME["danger_fg"] if self._needs_review(status) else THEME["fg_primary"],
+        )
+
+    def copy_selected_txn_id(self):
+        sel = self.tree.selection()
+        if not sel or sel[0] not in self.rows_by_iid:
+            messagebox.showinfo("Copy Transaction ID", "Select a transaction row first.")
+            return
+        txn_id = self.rows_by_iid[sel[0]][3]
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(txn_id)
+            if hasattr(self, "inspector_label"):
+                self.inspector_label.config(text=f"Copied Transaction ID to clipboard: {txn_id}", fg=THEME["primary"])
+        except Exception:
+            pass
 
     def apply_filter(self, event=None):
-        selected_wallet = self.filter_var.get().upper()
-        # Clear tree
         for item in self.tree.get_children():
             self.tree.delete(item)
         self.rows_by_iid.clear()
-            
-        # Reload from file (simple approach for UI)
-        if not os.path.exists(BACKUP_FILE): return
+        self._refresh_empty_state()
+
+        if not os.path.exists(BACKUP_FILE):
+            return
         try:
             with open(BACKUP_FILE, "r", encoding="utf-8-sig") as f:
                 reader = csv.reader(f)
                 next(reader, None)
                 for row in reader:
-                    if len(row) >= 6:
-                        wallet = row[2].upper()
-                        if selected_wallet == "ALL" or selected_wallet in wallet:
-                            status = row[6] if len(row) > 6 else "OK"
-                            tag = 'review' if self._needs_review(status) else 'ok'
-                            self._insert_row(row, tag)
+                    if len(row) >= 6 and self._row_matches_filters(row):
+                        status = row[6] if len(row) > 6 else "OK"
+                        tag = "review" if self._needs_review(status) else "ok"
+                        self._insert_row(row, tag)
+            self.update_totals_display()
         except Exception as e:
             logger.error(f"Filter error: {e}")
 
     def update_totals_display(self):
+        if not hasattr(self, "totals_frame"):
+            return
         for widget in self.totals_frame.winfo_children():
             widget.destroy()
-            
-        ttk.Label(self.totals_frame, text=f"Total: {sum(self.daily_totals.values())} EGP", font=('Arial', 12, 'bold'), foreground="green").pack(side='top', anchor='e')
-        
-        details = " | ".join([f"{k}: {v}" for k, v in self.daily_totals.items() if v > 0])
-        if details:
-            ttk.Label(self.totals_frame, text=details, font=('Arial', 9), foreground="gray").pack(side='top', anchor='e')
+
+        grand_total = round(sum(self.daily_totals.values()), 2)
+        pending_count = len(self.security_db.get("pending_balances", {})) if hasattr(self, "security_db") else 0
+        balances = self.security_db.get("balances", {}) if hasattr(self, "security_db") else {}
+
+        left = tk.Frame(self.totals_frame, bg=THEME["bg_card"])
+        left.pack(side="left", anchor="w")
+        tk.Label(left, text="TODAY'S VERIFIED TOTAL", font=("Segoe UI", 9, "bold"), bg=THEME["bg_card"], fg=THEME["fg_secondary"]).pack(anchor="w")
+        tk.Label(left, text=f"{grand_total:,.2f} EGP", font=("Segoe UI", 20, "bold"), bg=THEME["bg_card"], fg=THEME["success_fg"]).pack(anchor="w")
+
+        # Pending review alert badge (icon + text + high-contrast color)
+        badge_bg = THEME["danger_bg"] if pending_count > 0 else "#F1F5F9"
+        badge_fg = THEME["danger_fg"] if pending_count > 0 else THEME["fg_secondary"]
+        badge_txt = f"! {pending_count} Pending Review" if pending_count > 0 else "✓ 0 Pending Review"
+        tk.Label(
+            self.totals_frame,
+            text=badge_txt,
+            font=("Segoe UI", 10, "bold"),
+            bg=badge_bg,
+            fg=badge_fg,
+            padx=12,
+            pady=6,
+        ).pack(side="right", padx=(12, 0))
+
+        # Per-wallet mini cards
+        cards_wrap = tk.Frame(self.totals_frame, bg=THEME["bg_card"])
+        cards_wrap.pack(side="right")
+        for w_name in CANONICAL_WALLETS:
+            w_tot = self.daily_totals.get(w_name, 0.0)
+            w_bal = balances.get(w_name)
+            card = tk.Frame(cards_wrap, bg="#F8FAFC", highlightthickness=1, highlightbackground=THEME["border"], padx=10, pady=4)
+            card.pack(side="left", padx=4)
+            tk.Label(card, text=w_name, font=("Segoe UI", 8, "bold"), bg="#F8FAFC", fg=THEME["fg_secondary"]).pack(anchor="w")
+            tk.Label(card, text=f"{w_tot:,.2f} EGP", font=("Segoe UI", 10, "bold"), bg="#F8FAFC", fg=THEME["fg_primary"]).pack(anchor="w")
+            bal_str = f"Bal: {w_bal:,.2f}" if w_bal is not None else "Bal: --"
+            tk.Label(card, text=bal_str, font=("Segoe UI", 8), bg="#F8FAFC", fg=THEME["fg_secondary"]).pack(anchor="w")
+
+    def open_simulate_sms_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Simulate / Test Wallet SMS")
+        dlg.geometry("620x420")
+        dlg.configure(bg=THEME["bg_card"])
+        dlg.transient(self.root)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+
+        body = tk.Frame(dlg, bg=THEME["bg_card"], padx=16, pady=16)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(body, text="Test SMS Parser & Fraud Rules Locally", font=("Segoe UI", 12, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(anchor="w")
+        tk.Label(
+            body,
+            text="Paste a real wallet SMS or load a sample below. Note: simulated payments are processed into your local log/table.",
+            font=("Segoe UI", 9),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+        ).pack(anchor="w", pady=(2, 12))
+
+        top_row = tk.Frame(body, bg=THEME["bg_card"])
+        top_row.pack(fill="x", pady=(0, 8))
+        tk.Label(top_row, text="Sender ID:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"]).pack(side="left")
+        sender_var = tk.StringVar(value="VF-CASH")
+        ttk.Combobox(top_row, textvariable=sender_var, values=list(CANONICAL_WALLETS), width=18).pack(side="left", padx=8)
+
+        sms_box = tk.Text(body, height=9, font=("Consolas", 10), relief="solid", borderwidth=1, padx=8, pady=8)
+        sms_box.pack(fill="both", expand=True, pady=(0, 10))
+
+        def load_sample_ar():
+            rand_tx = str(int(time.time() * 1000))[-12:]
+            cur_bal = self.security_db.get("balances", {}).get("VF-CASH", 94.04)
+            new_bal = round(cur_bal + 500.0, 2)
+            sample = (
+                "تم استلام مبلغ 500.00 جنيه من 01220146998؛\n"
+                "المسجل بإسم SAYED RAMDAN MAHMOUD ABDELGELIL\n"
+                f"على رقم محفظتك 01055431933 بتاريخ 16:35 26-12-07.\n"
+                f"رصيدك الحالي: {new_bal:.2f} جنيه\n"
+                f"رقم العملية: {rand_tx}\n"
+                "تقدر تتابع كل مصروفاتك من تاريخ المعاملات على أبلكيشن أنا فودافون http://vf.eg/vfcash"
+            )
+            sender_var.set("VF-CASH")
+            sms_box.delete("1.0", tk.END)
+            sms_box.insert("1.0", sample)
+
+        def load_sample_bal():
+            rand_tx = str(int(time.time() * 1000))[-12:]
+            cur_bal = self.security_db.get("balances", {}).get("VF-CASH", 594.04)
+            now_stamp = datetime.now().strftime("%d-%m-%y %H:%M")
+            sample = (
+                f"Your current Vodafone Cash balance is {cur_bal:.2f} LE.\n"
+                f"Trx date: {now_stamp}\n"
+                f"Trx ID: {rand_tx}.\n"
+                "You can now easily track your remaining daily and monthly wallet limits through:\n"
+                "http://vf.eg/vfcash?id=WalletLimits"
+            )
+            sender_var.set("VF-CASH")
+            sms_box.delete("1.0", tk.END)
+            sms_box.insert("1.0", sample)
+
+        load_sample_ar()
+
+        actions = tk.Frame(body, bg=THEME["bg_card"])
+        actions.pack(fill="x")
+        ttk.Button(actions, text="Load Arabic Payment Sample", command=load_sample_ar).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Load Balance Reply Sample", command=load_sample_bal).pack(side="left")
+
+        def run_sim():
+            self.process_sms(sender_var.get().strip(), sms_box.get("1.0", tk.END).strip())
+            self.update_totals_display()
+            dlg.destroy()
+
+        ttk.Button(actions, text="Close (Esc)", command=dlg.destroy).pack(side="right")
+        ttk.Button(actions, text="Process SMS", style="Primary.TButton", command=run_sim).pack(side="right", padx=8)
+
+    # ==========================================
+    # 5. Tab 2: Editable Receipt Designer (Live Preview)
+    # ==========================================
+    def build_receipt_designer(self):
+        outer = ttk.Frame(self.tab_receipt, style="App.TFrame")
+        outer.pack(fill="both", expand=True, padx=16, pady=16)
+
+        # Left Pane: Scrollable Controls
+        left_wrap = tk.Frame(outer, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"])
+        left_wrap.pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+        r_canvas = tk.Canvas(left_wrap, bg=THEME["bg_card"], highlightthickness=0)
+        r_scroll = ttk.Scrollbar(left_wrap, orient="vertical", command=r_canvas.yview)
+        r_form = tk.Frame(r_canvas, bg=THEME["bg_card"], padx=16, pady=16)
+
+        r_form.bind("<Configure>", lambda e: r_canvas.configure(scrollregion=r_canvas.bbox("all")))
+        r_win = r_canvas.create_window((0, 0), window=r_form, anchor="nw")
+        r_canvas.bind("<Configure>", lambda e: r_canvas.itemconfigure(r_win, width=e.width))
+        r_canvas.configure(yscrollcommand=r_scroll.set)
+        self._bind_mousewheel(r_canvas)
+
+        r_canvas.pack(side="left", fill="both", expand=True)
+        r_scroll.pack(side="right", fill="y")
+
+        tk.Label(r_form, text="Editable Receipt Designer", font=("Segoe UI", 13, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(anchor="w")
+        tk.Label(
+            r_form,
+            text="Customize branding, fields, paper size, or write a custom receipt template. Preview updates live on the right.",
+            font=("Segoe UI", 9),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+        ).pack(anchor="w", pady=(2, 12))
+
+        # Section A: Printing Behavior & Paper Size
+        sec_print = ttk.LabelFrame(r_form, text=" 1. Print Behavior & Paper Format ", padding=12)
+        sec_print.pack(fill="x", pady=(0, 12))
+
+        self.auto_print_var = tk.BooleanVar(value=bool(self.settings.get("auto_print_enabled", True)))
+        self.print_review_var = tk.BooleanVar(value=bool(self.settings.get("print_on_review", True)))
+        self.receipt_cut_var = tk.BooleanVar(value=bool(self.settings.get("receipt_cut", True)))
+        self.receipt_width_var = tk.StringVar(value=str(self.settings.get("receipt_width", "32")))
+        self.receipt_copies_var = tk.StringVar(value=str(self.settings.get("receipt_copies", "1")))
+
+        ttk.Checkbutton(sec_print, text="Auto-print receipt when payment arrives", variable=self.auto_print_var, command=self._refresh_receipt_preview).grid(row=0, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Checkbutton(sec_print, text="Also print 'NEEDS REVIEW' receipts immediately (uncheck to print only verified)", variable=self.print_review_var, command=self._refresh_receipt_preview).grid(row=1, column=0, columnspan=2, sticky="w", pady=3)
+        ttk.Checkbutton(sec_print, text="Auto-cut paper after printing", variable=self.receipt_cut_var).grid(row=2, column=0, columnspan=2, sticky="w", pady=3)
+
+        tk.Label(sec_print, text="Paper Width:", bg=THEME["bg_card"], font=("Segoe UI", 10)).grid(row=3, column=0, sticky="w", pady=6)
+        width_box = ttk.Combobox(sec_print, textvariable=self.receipt_width_var, values=["32", "42", "48"], state="readonly", width=12)
+        width_box.grid(row=3, column=1, sticky="w", pady=6, padx=8)
+        width_box.bind("<<ComboboxSelected>>", lambda e: self._refresh_receipt_preview())
+        tk.Label(sec_print, text="(32 = 58mm thermal, 48 = 80mm thermal)", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).grid(row=3, column=2, sticky="w")
+
+        tk.Label(sec_print, text="Copies:", bg=THEME["bg_card"], font=("Segoe UI", 10)).grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Combobox(sec_print, textvariable=self.receipt_copies_var, values=["1", "2"], state="readonly", width=12).grid(row=4, column=1, sticky="w", pady=4, padx=8)
+
+        # Section B: Branding & Banners
+        sec_brand = ttk.LabelFrame(r_form, text=" 2. Store Header, Status Banners & Footer ", padding=12)
+        sec_brand.pack(fill="x", pady=(0, 12))
+
+        self.rcpt_shop_var = tk.StringVar(value=str(self.settings.get("receipt_shop_name", "E-WALLET PAYMENT")))
+        self.rcpt_sub_var = tk.StringVar(value=str(self.settings.get("receipt_subtitle", "")))
+        self.rcpt_paid_var = tk.StringVar(value=str(self.settings.get("receipt_paid_banner", "--- PAID ---")))
+        self.rcpt_rev_var = tk.StringVar(value=str(self.settings.get("receipt_review_banner", "--- NEEDS REVIEW --- | CHECK APP BALANCE")).replace("\n", " | "))
+        self.rcpt_foot_var = tk.StringVar(value=str(self.settings.get("receipt_footer", "")))
+
+        brand_fields = [
+            ("Store / Header Title:", self.rcpt_shop_var, "e.g. AL-BARAKA MARKET"),
+            ("Subtitle / Phone (optional):", self.rcpt_sub_var, "e.g. Branch 1 - Tel: 01000000000"),
+            ("Verified Status Banner:", self.rcpt_paid_var, "Printed when payment is OK"),
+            ("Review Warning Banner:", self.rcpt_rev_var, "Use ' | ' for a new line"),
+            ("Thank-You Footer (optional):", self.rcpt_foot_var, "e.g. Thank you for shopping with us!"),
+        ]
+        for idx, (lbl_txt, var, hint) in enumerate(brand_fields):
+            tk.Label(sec_brand, text=lbl_txt, bg=THEME["bg_card"], font=("Segoe UI", 10)).grid(row=idx, column=0, sticky="w", pady=4)
+            ent = ttk.Entry(sec_brand, textvariable=var, width=32)
+            ent.grid(row=idx, column=1, sticky="ew", pady=4, padx=8)
+            ent.bind("<KeyRelease>", lambda e: self._refresh_receipt_preview())
+            tk.Label(sec_brand, text=hint, bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).grid(row=idx, column=2, sticky="w")
+        sec_brand.columnconfigure(1, weight=1)
+
+        # Section C: Visible Fields OR Custom Template
+        sec_fields = ttk.LabelFrame(r_form, text=" 3. Receipt Body Fields & Custom Template ", padding=12)
+        sec_fields.pack(fill="x", pady=(0, 12))
+
+        self.rcpt_show_wallet = tk.BooleanVar(value=bool(self.settings.get("receipt_show_wallet", True)))
+        self.rcpt_show_amount = tk.BooleanVar(value=bool(self.settings.get("receipt_show_amount", True)))
+        self.rcpt_show_sender = tk.BooleanVar(value=bool(self.settings.get("receipt_show_sender", True)))
+        self.rcpt_mask_sender = tk.BooleanVar(value=bool(self.settings.get("receipt_mask_sender", False)))
+        self.rcpt_show_name = tk.BooleanVar(value=bool(self.settings.get("receipt_show_sender_name", True)))
+        self.rcpt_show_txn = tk.BooleanVar(value=bool(self.settings.get("receipt_show_txn", True)))
+        self.rcpt_show_dt = tk.BooleanVar(value=bool(self.settings.get("receipt_show_datetime", True)))
+        self.rcpt_use_custom = tk.BooleanVar(value=bool(self.settings.get("receipt_use_custom_template", False)))
+
+        checks = [
+            ("Show Wallet Name (VF-CASH, ...)", self.rcpt_show_wallet, 0, 0),
+            ("Show Payment Amount (EGP)", self.rcpt_show_amount, 0, 1),
+            ("Show Sender Phone Number", self.rcpt_show_sender, 1, 0),
+            ("Mask Sender Phone (012****6998)", self.rcpt_mask_sender, 1, 1),
+            ("Show Registered Customer Name", self.rcpt_show_name, 2, 0),
+            ("Show Transaction Reference ID", self.rcpt_show_txn, 2, 1),
+            ("Show Date & Time", self.rcpt_show_dt, 3, 0),
+        ]
+        for txt, var, r_i, c_i in checks:
+            ttk.Checkbutton(sec_fields, text=txt, variable=var, command=self._refresh_receipt_preview).grid(row=r_i, column=c_i, sticky="w", pady=3, padx=(0, 12))
+
+        ttk.Separator(sec_fields, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=10)
+        ttk.Checkbutton(
+            sec_fields,
+            text="Use Custom Free-Form Body Template (advanced layout control)",
+            variable=self.rcpt_use_custom,
+            command=self._refresh_receipt_preview,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        chips_frame = tk.Frame(sec_fields, bg=THEME["bg_card"])
+        chips_frame.grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        tk.Label(chips_frame, text="Insert tag:", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 4))
+        for token in ("{wallet}", "{amount}", "{sender}", "{sender_name}", "{txn_id}", "{date}", "{time}", "{divider}"):
+            b = tk.Button(
+                chips_frame,
+                text=token,
+                font=("Consolas", 8),
+                bg="#EFF6FF",
+                fg=THEME["primary"],
+                relief="flat",
+                padx=5,
+                pady=2,
+                command=lambda t=token: self._insert_template_token(t),
+            )
+            b.pack(side="left", padx=2)
+
+        self.rcpt_template_text = tk.Text(sec_fields, height=7, font=("Consolas", 10), relief="solid", borderwidth=1, padx=8, pady=6)
+        self.rcpt_template_text.grid(row=7, column=0, columnspan=2, sticky="ew")
+        self.rcpt_template_text.insert("1.0", str(self.settings.get("receipt_custom_template", DEFAULT_RECEIPT_TEMPLATE)))
+        self.rcpt_template_text.bind("<KeyRelease>", lambda e: self._refresh_receipt_preview())
+        sec_fields.columnconfigure(0, weight=1)
+        sec_fields.columnconfigure(1, weight=1)
+
+        tpl_btns = tk.Frame(sec_fields, bg=THEME["bg_card"])
+        tpl_btns.grid(row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(tpl_btns, text="Reset Default Template", command=self._reset_receipt_template).pack(side="left")
+
+        # Right Pane: Live Thermal Paper Preview
+        right_desk = tk.Frame(outer, bg=THEME["paper_desk"], width=360, padx=20, pady=16)
+        right_desk.pack(side="right", fill="y")
+        right_desk.pack_propagate(False)
+
+        top_prev = tk.Frame(right_desk, bg=THEME["paper_desk"])
+        top_prev.pack(fill="x", pady=(0, 10))
+        tk.Label(top_prev, text="LIVE THERMAL PREVIEW", font=("Segoe UI", 10, "bold"), bg=THEME["paper_desk"], fg="#F8FAFC").pack(side="left")
+        self.preview_review_toggle = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            top_prev,
+            text="Preview REVIEW state",
+            variable=self.preview_review_toggle,
+            command=self._refresh_receipt_preview,
+            bg=THEME["paper_desk"],
+            fg="#CBD5E1",
+            selectcolor=THEME["paper_desk"],
+            activebackground=THEME["paper_desk"],
+            font=("Segoe UI", 9),
+        ).pack(side="right")
+
+        paper_card = tk.Frame(right_desk, bg=THEME["paper_bg"], padx=14, pady=14, highlightthickness=1, highlightbackground="#94A3B8")
+        paper_card.pack(fill="both", expand=True)
+
+        self.receipt_preview_box = tk.Text(
+            paper_card,
+            font=("Consolas", 10),
+            bg=THEME["paper_bg"],
+            fg=THEME["paper_fg"],
+            relief="flat",
+            state="disabled",
+            wrap="none",
+        )
+        self.receipt_preview_box.pack(fill="both", expand=True)
+
+        prev_actions = tk.Frame(right_desk, bg=THEME["paper_desk"])
+        prev_actions.pack(fill="x", pady=(12, 0))
+        ttk.Button(prev_actions, text="💾 Save Receipt Design", style="Primary.TButton", command=self.save_settings).pack(fill="x", pady=(0, 6))
+        ttk.Button(prev_actions, text="🖨 Test Print Sample", command=self.test_print_sample).pack(fill="x")
+
+        self._refresh_receipt_preview()
+
+    def _insert_template_token(self, token):
+        try:
+            self.rcpt_use_custom.set(True)
+            self.rcpt_template_text.insert(tk.INSERT, token)
+            self._refresh_receipt_preview()
+        except Exception:
+            pass
+
+    def _reset_receipt_template(self):
+        self.rcpt_template_text.delete("1.0", tk.END)
+        self.rcpt_template_text.insert("1.0", DEFAULT_RECEIPT_TEMPLATE)
+        self._refresh_receipt_preview()
+
+    def _current_receipt_cfg(self):
+        """Reads live receipt UI variables if initialized, otherwise falls back to saved self.settings."""
+        if hasattr(self, "rcpt_shop_var"):
+            return {
+                "receipt_width": self.receipt_width_var.get(),
+                "receipt_shop_name": self.rcpt_shop_var.get().strip() or "E-WALLET PAYMENT",
+                "receipt_subtitle": self.rcpt_sub_var.get().strip(),
+                "receipt_paid_banner": self.rcpt_paid_var.get().strip() or "--- PAID ---",
+                "receipt_review_banner": self.rcpt_rev_var.get().replace(" | ", "\n").strip() or "--- NEEDS REVIEW ---\nCHECK APP BALANCE",
+                "receipt_footer": self.rcpt_foot_var.get().strip(),
+                "receipt_show_wallet": self.rcpt_show_wallet.get(),
+                "receipt_show_amount": self.rcpt_show_amount.get(),
+                "receipt_show_sender": self.rcpt_show_sender.get(),
+                "receipt_mask_sender": self.rcpt_mask_sender.get(),
+                "receipt_show_sender_name": self.rcpt_show_name.get(),
+                "receipt_show_txn": self.rcpt_show_txn.get(),
+                "receipt_show_datetime": self.rcpt_show_dt.get(),
+                "receipt_use_custom_template": self.rcpt_use_custom.get(),
+                "receipt_custom_template": self.rcpt_template_text.get("1.0", tk.END).rstrip("\n"),
+            }
+        return self.settings
+
+    def format_receipt_parts(self, wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=False, sender_name="", cfg=None):
+        """Builds structured receipt sections (header_title, subtitle, body_text, status_banner, footer, width)
+        from current editable receipt configuration."""
+        c = cfg or self.settings
+        try:
+            width = max(24, min(64, int(c.get("receipt_width", 32))))
+        except (TypeError, ValueError):
+            width = 32
+
+        divider = "=" * min(width, 32)
+        dash_div = "-" * min(width, 32)
+        disp_sender = mask_phone(sender) if c.get("receipt_mask_sender", False) else str(sender)
+        raw_txn = str(trans_id).split("_", 1)[-1] if "_" in str(trans_id) else str(trans_id)
+        status_banner = (
+            str(c.get("receipt_review_banner", "--- NEEDS REVIEW ---\nCHECK APP BALANCE"))
+            if needs_review
+            else str(c.get("receipt_paid_banner", "--- PAID ---"))
+        )
+        shop_name = str(c.get("receipt_shop_name", "E-WALLET PAYMENT")).strip() or "E-WALLET PAYMENT"
+        subtitle = str(c.get("receipt_subtitle", "")).strip()
+        footer = str(c.get("receipt_footer", "")).strip()
+
+        if c.get("receipt_use_custom_template", False):
+            tpl = str(c.get("receipt_custom_template", DEFAULT_RECEIPT_TEMPLATE))
+            tokens = {
+                "{shop_name}": shop_name,
+                "{shop_subtitle}": subtitle,
+                "{wallet}": str(wallet_name),
+                "{amount}": str(amount),
+                "{sender}": disp_sender,
+                "{sender_masked}": mask_phone(sender),
+                "{sender_name}": str(sender_name or "-"),
+                "{txn_id}": str(trans_id),
+                "{raw_txn}": raw_txn,
+                "{date}": str(date),
+                "{time}": str(time_str),
+                "{status}": status_banner,
+                "{footer}": footer,
+                "{divider}": dash_div,
+            }
+            body_lines = []
+            for line in tpl.splitlines():
+                if "{sender_name}" in line and not sender_name:
+                    continue
+                rendered = line
+                for k, v in tokens.items():
+                    rendered = rendered.replace(k, v)
+                body_lines.append(rendered)
+            body_text = "\n".join(body_lines)
+        else:
+            lines = []
+            if c.get("receipt_show_wallet", True):
+                lines.append(f"Wallet  : {wallet_name}")
+            if c.get("receipt_show_amount", True):
+                lines.append(f"Amount  : {amount} EGP")
+            if c.get("receipt_show_sender", True):
+                lines.append(f"Sender  : {disp_sender}")
+            if c.get("receipt_show_sender_name", True) and sender_name:
+                lines.append(f"Name    : {sender_name}")
+            if c.get("receipt_show_txn", True):
+                lines.append(f"Trans ID: {trans_id}")
+            if c.get("receipt_show_datetime", True):
+                lines.append(f"Date    : {date} {time_str}")
+            body_text = "\n".join(lines)
+
+        return {
+            "width": width,
+            "divider": divider,
+            "shop_name": shop_name,
+            "subtitle": subtitle,
+            "is_reprint": is_reprint,
+            "body_text": body_text,
+            "status_banner": status_banner,
+            "footer": footer,
+        }
+
+    def render_receipt_preview_text(self, wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=False, sender_name="", cfg=None):
+        parts = self.format_receipt_parts(
+            wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=is_reprint, sender_name=sender_name, cfg=cfg
+        )
+        w = parts["width"]
+        out = [parts["shop_name"].center(w), parts["divider"].center(w)]
+        if parts["subtitle"]:
+            out.append(parts["subtitle"].center(w))
+        out.append("")
+        if parts["is_reprint"]:
+            out.append("*** REPRINT ***".center(w))
+            out.append("")
+        if parts["body_text"]:
+            out.extend(parts["body_text"].splitlines())
+            out.append("")
+        for bline in parts["status_banner"].splitlines():
+            out.append(bline.center(w))
+        if parts["footer"]:
+            out.append("")
+            for fline in parts["footer"].splitlines():
+                out.append(fline.center(w))
+        return "\n".join(out)
+
+    def _refresh_receipt_preview(self):
+        box = getattr(self, "receipt_preview_box", None)
+        if box is None:
+            return
+        cfg = self._current_receipt_cfg()
+        is_rev = bool(self.preview_review_toggle.get()) if hasattr(self, "preview_review_toggle") else False
+        preview = self.render_receipt_preview_text(
+            wallet_name="VF-CASH",
+            amount="500.00",
+            sender="01220146998",
+            trans_id="VF-CASH_026608897651",
+            date=datetime.now().strftime("%Y-%m-%d"),
+            time_str="16:35:00",
+            needs_review=is_rev,
+            is_reprint=False,
+            sender_name="SAYED RAMDAN MAHMOUD",
+            cfg=cfg,
+        )
+        box.configure(state="normal")
+        box.delete("1.0", tk.END)
+        box.insert("1.0", preview)
+        box.configure(state="disabled")
+
+    def test_print_sample(self):
+        self.save_settings(silent=True)
+        is_rev = bool(self.preview_review_toggle.get()) if hasattr(self, "preview_review_toggle") else False
+        self.print_receipt(
+            "VF-CASH",
+            500.0,
+            "01220146998",
+            "VF-CASH_026608897651",
+            datetime.now().strftime("%Y-%m-%d"),
+            datetime.now().strftime("%H:%M:%S"),
+            is_rev,
+            is_reprint=True,
+            sender_name="SAYED RAMDAN MAHMOUD",
+        )
+
+    # ==========================================
+    # 6. Tab 3: Granular Settings & Easy Controls
+    # ==========================================
+    def _bind_mousewheel(self, canvas):
+        def _on_wheel(event):
+            try:
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except Exception:
+                pass
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _on_wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
 
     def build_settings(self):
-        content = ttk.Frame(self.tab_settings, padding=20)
-        content.pack(fill='both', expand=True)
-        
-        # Use canvas/scrollbar for settings if it gets too long
-        canvas = tk.Canvas(content)
-        scrollbar = ttk.Scrollbar(content, orient="vertical", command=canvas.yview)
-        scrollable_frame = ttk.Frame(canvas)
-        
+        outer = ttk.Frame(self.tab_settings, style="App.TFrame")
+        outer.pack(fill="both", expand=True, padx=16, pady=16)
+
+        card_wrap = tk.Frame(outer, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"])
+        card_wrap.pack(fill="both", expand=True, pady=(0, 10))
+
+        canvas = tk.Canvas(card_wrap, bg=THEME["bg_card"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(card_wrap, orient="vertical", command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg=THEME["bg_card"], padx=20, pady=16)
+
         scrollable_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        c_win = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(c_win, width=e.width))
         canvas.configure(yscrollcommand=scrollbar.set)
-        
+        self._bind_mousewheel(canvas)
+
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
-        ttk.Label(scrollable_frame, text="System Configuration", style="Header.TLabel").pack(anchor='center', pady=(0, 20))
+        tk.Label(scrollable_frame, text="System Settings & Fraud Controls", font=("Segoe UI", 14, "bold"), bg=THEME["bg_card"], fg=THEME["fg_primary"]).pack(anchor="w")
+        tk.Label(
+            scrollable_frame,
+            text="Configure your SMS receiver hardware, wallet rules, security thresholds, printer USB IDs, and cloud sync.",
+            font=("Segoe UI", 9),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+        ).pack(anchor="w", pady=(2, 14))
+
+        # --- Card 1: Receiver Mode & Connection ---
+        conn_frame = ttk.LabelFrame(scrollable_frame, text=" 1. SMS Receiver Mode & Connection ", padding=14)
+        conn_frame.pack(fill="x", pady=(0, 12))
 
         self.mode_var = tk.StringVar(value=self.settings.get("mode", "serial"))
-        
-        # 1. Device Frame
-        device_frame = ttk.LabelFrame(scrollable_frame, text=" 1. Receiver Device ", padding=15)
-        device_frame.pack(fill='x', pady=5)
-        ttk.Radiobutton(device_frame, text="USB Modem (Serial)", variable=self.mode_var, value="serial").pack(anchor='w', pady=5)
-        ttk.Radiobutton(device_frame, text="Android App (Wi-Fi)", variable=self.mode_var, value="android").pack(anchor='w', pady=5)
+        ttk.Radiobutton(
+            conn_frame,
+            text="USB GSM Modem / Nokia Phone (Recommended - Offline Serial AT Mode)",
+            variable=self.mode_var,
+            value="serial",
+            command=self._sync_mode_ui_state,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=3)
+        ttk.Radiobutton(
+            conn_frame,
+            text="Android Companion App (Local Wi-Fi Bridge — Offline Queue & Auto-Sync)",
+            variable=self.mode_var,
+            value="android",
+            command=self._sync_mode_ui_state,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 10))
 
-        # 2. Connection Frame
-        conn_frame = ttk.LabelFrame(scrollable_frame, text=" 2. Connection & Security ", padding=15)
-        conn_frame.pack(fill='x', pady=5)
-        
-        ttk.Label(conn_frame, text="COM Port:").grid(row=0, column=0, sticky='w', pady=5, padx=5)
-        self.com_entry = ttk.Entry(conn_frame, width=20)
-        self.com_entry.insert(0, self.settings.get("com_port", "COM3"))
-        self.com_entry.grid(row=0, column=1, pady=5, padx=5, sticky='w')
+        # Serial row
+        tk.Label(conn_frame, text="COM Port:", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=2, column=0, sticky="w", pady=4)
+        serial_row = tk.Frame(conn_frame, bg=THEME["bg_card"])
+        serial_row.grid(row=2, column=1, columnspan=3, sticky="w", pady=4)
+        self.com_entry = ttk.Combobox(serial_row, width=14, values=["COM1", "COM2", "COM3", "COM4", "COM5", "COM6"])
+        self.com_entry.set(self.settings.get("com_port", "COM3"))
+        self.com_entry.pack(side="left", padx=(0, 8))
+        ttk.Button(serial_row, text="🔄 Scan Ports", command=self.scan_com_ports).pack(side="left", padx=(0, 16))
 
-        ttk.Label(conn_frame, text="Wi-Fi Port:").grid(row=1, column=0, sticky='w', pady=5, padx=5)
-        self.port_entry = ttk.Entry(conn_frame, width=20)
-        self.port_entry.insert(0, self.settings.get("flask_port", "5000"))
-        self.port_entry.grid(row=1, column=1, pady=5, padx=5, sticky='w')
+        tk.Label(serial_row, text="Baud:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
+        self.baud_var = tk.StringVar(value=str(self.settings.get("serial_baud", "9600")))
+        ttk.Combobox(serial_row, textvariable=self.baud_var, values=["9600", "19200", "38400", "115200"], state="readonly", width=8).pack(side="left", padx=(0, 16))
 
-        ttk.Label(conn_frame, text="API Key:").grid(row=2, column=0, sticky='w', pady=5, padx=5)
-        key_frame = ttk.Frame(conn_frame)
-        key_frame.grid(row=2, column=1, pady=5, padx=5, sticky='w')
-        self.api_key_entry = ttk.Entry(key_frame, width=32)
+        tk.Label(serial_row, text="Poll (sec):", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
+        self.poll_entry = ttk.Entry(serial_row, width=5)
+        self.poll_entry.insert(0, str(self.settings.get("serial_poll_sec", "3")))
+        self.poll_entry.pack(side="left")
+
+        self.delete_sim_var = tk.BooleanVar(value=bool(self.settings.get("delete_sim_sms", True)))
+        ttk.Checkbutton(
+            conn_frame,
+            text="Auto-delete processed SMS from SIM card (prevents SIM memory filling up after ~40 messages)",
+            variable=self.delete_sim_var,
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 10))
+
+        ttk.Separator(conn_frame, orient="horizontal").grid(row=4, column=0, columnspan=4, sticky="ew", pady=6)
+
+        # Android Webhook row
+        tk.Label(conn_frame, text="Wi-Fi Port:", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=5, column=0, sticky="w", pady=4)
+        wifi_row = tk.Frame(conn_frame, bg=THEME["bg_card"])
+        wifi_row.grid(row=5, column=1, columnspan=3, sticky="w", pady=4)
+        self.port_entry = ttk.Entry(wifi_row, width=10)
+        self.port_entry.insert(0, str(self.settings.get("flask_port", "5000")))
+        self.port_entry.pack(side="left", padx=(0, 12))
+        self.port_entry.bind("<KeyRelease>", lambda e: self._update_webhook_url_preview())
+
+        self.webhook_url_label = tk.Label(wifi_row, text="", font=("Consolas", 9), bg="#EFF6FF", fg=THEME["primary"], padx=8, pady=3)
+        self.webhook_url_label.pack(side="left", padx=(0, 8))
+        ttk.Button(wifi_row, text="Copy URL", command=self.copy_webhook_url).pack(side="left", padx=(0, 6))
+        ttk.Button(wifi_row, text="📱 Copy Pairing Code", style="Primary.TButton", command=self.copy_android_pairing_code).pack(side="left")
+
+        tk.Label(conn_frame, text="Webhook Key:", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=6, column=0, sticky="w", pady=4)
+        key_frame = tk.Frame(conn_frame, bg=THEME["bg_card"])
+        key_frame.grid(row=6, column=1, columnspan=3, sticky="w", pady=4)
+        self._key_visible = False
+        self.api_key_entry = ttk.Entry(key_frame, width=34, show="•")
         self.api_key_entry.insert(0, self.settings.get("api_key", ""))
-        self.api_key_entry.pack(side='left', padx=(0, 10))
-        ttk.Button(key_frame, text="Generate New", command=self.generate_new_key).pack(side='left')
+        self.api_key_entry.pack(side="left", padx=(0, 6))
+        self.toggle_key_btn = ttk.Button(key_frame, text="Show", command=self._toggle_api_key_visibility)
+        self.toggle_key_btn.pack(side="left", padx=(0, 6))
+        ttk.Button(key_frame, text="Copy Key", command=self.copy_api_key).pack(side="left", padx=(0, 6))
+        ttk.Button(key_frame, text="Generate New", command=self.generate_new_key).pack(side="left")
 
-        # 3. Google Sheets Frame
-        sheets_frame = ttk.LabelFrame(scrollable_frame, text=" 3. Google Sheets Cloud Backup ", padding=15)
-        sheets_frame.pack(fill='x', pady=5)
-        
-        self.sheets_enabled_var = tk.BooleanVar(value=self.settings.get("sheets_enabled", False))
-        ttk.Checkbutton(sheets_frame, text="Enable Google Sheets Upload", variable=self.sheets_enabled_var).grid(row=0, column=0, columnspan=2, sticky='w', pady=5, padx=5)
-        
-        ttk.Label(sheets_frame, text="Sheet Name:").grid(row=1, column=0, sticky='w', pady=5, padx=5)
-        self.sheet_name_entry = ttk.Entry(sheets_frame, width=30)
-        self.sheet_name_entry.insert(0, self.settings.get("sheet_name", "VFCash_Log"))
-        self.sheet_name_entry.grid(row=1, column=1, pady=5, padx=5, sticky='w')
-        ttk.Label(sheets_frame, text="(Requires valid credentials.json in app folder)").grid(row=2, column=0, columnspan=2, sticky='w', padx=5)
+        tk.Label(conn_frame, text="Brute-Force Ban:", bg=THEME["bg_card"]).grid(row=7, column=0, sticky="w", pady=4)
+        ban_row = tk.Frame(conn_frame, bg=THEME["bg_card"])
+        ban_row.grid(row=7, column=1, columnspan=3, sticky="w", pady=4)
+        tk.Label(ban_row, text="Ban IP after", bg=THEME["bg_card"]).pack(side="left")
+        self.max_attempts_entry = ttk.Entry(ban_row, width=5)
+        self.max_attempts_entry.insert(0, str(self.settings.get("webhook_max_attempts", "5")))
+        self.max_attempts_entry.pack(side="left", padx=4)
+        tk.Label(ban_row, text="bad keys for", bg=THEME["bg_card"]).pack(side="left")
+        self.ban_minutes_entry = ttk.Entry(ban_row, width=5)
+        self.ban_minutes_entry.insert(0, str(self.settings.get("webhook_ban_minutes", "5")))
+        self.ban_minutes_entry.pack(side="left", padx=4)
+        tk.Label(ban_row, text="minutes", bg=THEME["bg_card"]).pack(side="left")
 
-        # 4. Advanced Limits & Hardware
-        adv_frame = ttk.LabelFrame(scrollable_frame, text=" 4. Limits & Printer Hardware ", padding=15)
-        adv_frame.pack(fill='x', pady=5)
-        
-        ttk.Label(adv_frame, text="Max Allowed Amount (EGP):").grid(row=0, column=0, sticky='w', pady=5, padx=5)
-        self.max_amount_entry = ttk.Entry(adv_frame, width=20)
-        self.max_amount_entry.insert(0, self.settings.get("max_amount", "200000"))
-        self.max_amount_entry.grid(row=0, column=1, pady=5, padx=5, sticky='w')
-        
-        ttk.Label(adv_frame, text="Printer VID (Hex):").grid(row=1, column=0, sticky='w', pady=5, padx=5)
-        self.printer_vid_entry = ttk.Entry(adv_frame, width=20)
-        self.printer_vid_entry.insert(0, self.settings.get("printer_vid", "04b8"))
-        self.printer_vid_entry.grid(row=1, column=1, pady=5, padx=5, sticky='w')
-        
-        ttk.Label(adv_frame, text="Printer PID (Hex):").grid(row=2, column=0, sticky='w', pady=5, padx=5)
-        self.printer_pid_entry = ttk.Entry(adv_frame, width=20)
-        self.printer_pid_entry.insert(0, self.settings.get("printer_pid", "0202"))
-        self.printer_pid_entry.grid(row=2, column=1, pady=5, padx=5, sticky='w')
-        
+        self._update_webhook_url_preview()
+
+        # --- Card 2: Wallets, Limits & Fraud Protection ---
+        sec_fraud = ttk.LabelFrame(scrollable_frame, text=" 2. Accepted Wallets, Amount Limits & Fraud Controls ", padding=14)
+        sec_fraud.pack(fill="x", pady=(0, 12))
+
+        enabled_set = set(self.settings.get("enabled_wallets", list(CANONICAL_WALLETS)))
+        self.wallet_vars = {}
+        w_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        w_row.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        tk.Label(w_row, text="Active Wallets:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"]).pack(side="left", padx=(0, 10))
+        for w_name in CANONICAL_WALLETS:
+            v = tk.BooleanVar(value=(w_name in enabled_set))
+            self.wallet_vars[w_name] = v
+            ttk.Checkbutton(w_row, text=w_name, variable=v).pack(side="left", padx=6)
+
+        tk.Label(sec_fraud, text="Extra Sender IDs:", bg=THEME["bg_card"]).grid(row=1, column=0, sticky="w", pady=4)
+        self.extra_senders_entry = ttk.Entry(sec_fraud, width=32)
+        self.extra_senders_entry.insert(0, str(self.settings.get("extra_senders", "")))
+        self.extra_senders_entry.grid(row=1, column=1, sticky="w", pady=4, padx=6)
+        tk.Label(sec_fraud, text="(Optional comma-separated carrier sender names; phone numbers are always blocked)", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).grid(row=1, column=2, columnspan=2, sticky="w")
+
+        tk.Label(sec_fraud, text="Amount Range (EGP):", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=2, column=0, sticky="w", pady=6)
+        amt_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        amt_row.grid(row=2, column=1, columnspan=3, sticky="w", pady=6)
+        tk.Label(amt_row, text="Min:", bg=THEME["bg_card"]).pack(side="left")
+        self.min_amount_entry = ttk.Entry(amt_row, width=10)
+        self.min_amount_entry.insert(0, str(self.settings.get("min_amount", "0.01")))
+        self.min_amount_entry.pack(side="left", padx=(4, 14))
+        tk.Label(amt_row, text="Max:", bg=THEME["bg_card"]).pack(side="left")
+        self.max_amount_entry = ttk.Entry(amt_row, width=12)
+        self.max_amount_entry.insert(0, str(self.settings.get("max_amount", "200000")))
+        self.max_amount_entry.pack(side="left", padx=(4, 14))
+        tk.Label(amt_row, text="Balance tolerance (EGP):", bg=THEME["bg_card"]).pack(side="left")
+        self.tolerance_entry = ttk.Entry(amt_row, width=7)
+        self.tolerance_entry.insert(0, str(self.settings.get("balance_tolerance", "0.10")))
+        self.tolerance_entry.pack(side="left", padx=4)
+
+        self.allow_deposits_var = tk.BooleanVar(value=bool(self.settings.get("allow_non_phone_deposits", True)))
+        ttk.Checkbutton(
+            sec_fraud,
+            text="Accept ATM / Fawry / InstaPay deposit SMS messages that do not contain an 11-digit mobile number",
+            variable=self.allow_deposits_var,
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=3)
+
+        self.require_balance_var = tk.BooleanVar(value=bool(self.settings.get("require_balance", True)))
+        ttk.Checkbutton(
+            sec_fraud,
+            text="Require wallet balance in every SMS (missing balance is marked REVIEW - strongly recommended)",
+            variable=self.require_balance_var,
+        ).grid(row=4, column=0, columnspan=4, sticky="w", pady=3)
+
         self.auto_enabled_var = tk.BooleanVar(value=bool(self.settings.get("auto_approve_enabled", True)))
-        ttk.Checkbutton(adv_frame, text="Smart auto-approval (chained transactions after a cashier approval)", variable=self.auto_enabled_var).grid(row=3, column=0, columnspan=2, sticky='w', pady=5, padx=5)
-        ttk.Label(adv_frame, text="Auto-approve only up to (EGP):").grid(row=4, column=0, sticky='w', pady=5, padx=5)
-        self.auto_max_entry = ttk.Entry(adv_frame, width=20)
+        auto_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        auto_row.grid(row=5, column=0, columnspan=4, sticky="w", pady=4)
+        ttk.Checkbutton(
+            auto_row,
+            text="Smart chained auto-approval after cashier approval, up to (EGP):",
+            variable=self.auto_enabled_var,
+        ).pack(side="left")
+        self.auto_max_entry = ttk.Entry(auto_row, width=10)
         self.auto_max_entry.insert(0, str(self.settings.get("auto_approve_max", "1000")))
-        self.auto_max_entry.grid(row=4, column=1, pady=5, padx=5, sticky='w')
-        
-        self.verify_enabled_var = tk.BooleanVar(value=bool(self.settings.get("balance_verify_enabled", True)))
-        ttk.Checkbutton(adv_frame, text="Treat a wallet balance reply SMS as confirmation", variable=self.verify_enabled_var).grid(row=5, column=0, columnspan=2, sticky='w', pady=5, padx=5)
-        self.verify_arm_var = tk.BooleanVar(value=bool(self.settings.get("verify_require_arm", False)))
-        ttk.Checkbutton(adv_frame, text="...only after I press 'Expect balance check' (safer)", variable=self.verify_arm_var).grid(row=6, column=0, columnspan=2, sticky='w', pady=5, padx=5)
+        self.auto_max_entry.pack(side="left", padx=6)
 
-        ttk.Button(scrollable_frame, text="Save All Settings", command=self.save_settings).pack(pady=20, ipadx=20, ipady=5)
+        self.verify_enabled_var = tk.BooleanVar(value=bool(self.settings.get("balance_verify_enabled", True)))
+        ttk.Checkbutton(
+            sec_fraud,
+            text="Confirm pending REVIEW payments automatically when an official wallet balance-inquiry SMS matches",
+            variable=self.verify_enabled_var,
+        ).grid(row=6, column=0, columnspan=4, sticky="w", pady=3)
+
+        arm_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        arm_row.grid(row=7, column=0, columnspan=4, sticky="w", pady=3)
+        self.verify_arm_var = tk.BooleanVar(value=bool(self.settings.get("verify_require_arm", False)))
+        ttk.Checkbutton(
+            arm_row,
+            text="Only accept balance-inquiry SMS after pressing 'Expect Balance Check' for (sec):",
+            variable=self.verify_arm_var,
+        ).pack(side="left")
+        self.arm_duration_entry = ttk.Entry(arm_row, width=7)
+        self.arm_duration_entry.insert(0, str(self.settings.get("arm_duration_sec", "180")))
+        self.arm_duration_entry.pack(side="left", padx=6)
+
+        base_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        base_row.grid(row=8, column=0, columnspan=4, sticky="w", pady=(8, 2))
+        ttk.Button(base_row, text="↺ Reset Tracked Wallet Baselines", command=self.reset_wallet_baselines).pack(side="left")
+        tk.Label(
+            base_row,
+            text="  Use after an ATM withdrawal / cash-out so the next verified payment starts a fresh balance baseline.",
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        # --- Card 3: Printer & Desktop Notifications ---
+        hw_frame = ttk.LabelFrame(scrollable_frame, text=" 3. Thermal USB Printer & Desktop Alerts ", padding=14)
+        hw_frame.pack(fill="x", pady=(0, 12))
+
+        p_row = tk.Frame(hw_frame, bg=THEME["bg_card"])
+        p_row.pack(fill="x", pady=4)
+        tk.Label(p_row, text="USB Vendor ID (Hex):", bg=THEME["bg_card"]).pack(side="left")
+        self.printer_vid_entry = ttk.Entry(p_row, width=10)
+        self.printer_vid_entry.insert(0, self.settings.get("printer_vid", "04b8"))
+        self.printer_vid_entry.pack(side="left", padx=(6, 16))
+
+        tk.Label(p_row, text="Product ID (Hex):", bg=THEME["bg_card"]).pack(side="left")
+        self.printer_pid_entry = ttk.Entry(p_row, width=10)
+        self.printer_pid_entry.insert(0, self.settings.get("printer_pid", "0202"))
+        self.printer_pid_entry.pack(side="left", padx=(6, 16))
+        ttk.Button(p_row, text="🖨 Test Printer", command=self.test_print_sample).pack(side="left")
+
+        self.notifications_var = tk.BooleanVar(value=bool(self.settings.get("notifications_enabled", True)))
+        ttk.Checkbutton(hw_frame, text="Show Windows desktop toast notifications on incoming payments", variable=self.notifications_var).pack(anchor="w", pady=(6, 0))
+
+        # --- Card 4: Google Sheets Cloud Backup ---
+        sheets_frame = ttk.LabelFrame(scrollable_frame, text=" 4. Google Sheets Cloud Sync & Local Data ", padding=14)
+        sheets_frame.pack(fill="x", pady=(0, 6))
+
+        self.sheets_enabled_var = tk.BooleanVar(value=bool(self.settings.get("sheets_enabled", False)))
+        ttk.Checkbutton(sheets_frame, text="Enable Google Sheets background sync (with offline retry queue)", variable=self.sheets_enabled_var).grid(row=0, column=0, columnspan=3, sticky="w", pady=4)
+
+        tk.Label(sheets_frame, text="Spreadsheet Name:", bg=THEME["bg_card"]).grid(row=1, column=0, sticky="w", pady=4)
+        self.sheet_name_entry = ttk.Entry(sheets_frame, width=28)
+        self.sheet_name_entry.insert(0, self.settings.get("sheet_name", "VFCash_Log"))
+        self.sheet_name_entry.grid(row=1, column=1, sticky="w", pady=4, padx=8)
+
+        creds_ok = os.path.exists("credentials.json")
+        creds_txt = "✓ credentials.json found" if creds_ok else "✗ credentials.json not found in app folder"
+        self.creds_status_lbl = tk.Label(
+            sheets_frame,
+            text=creds_txt,
+            bg=THEME["success_bg"] if creds_ok else "#F1F5F9",
+            fg=THEME["success_fg"] if creds_ok else THEME["fg_secondary"],
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+        )
+        self.creds_status_lbl.grid(row=1, column=2, sticky="w", padx=6)
+
+        # Sticky Save Bar
+        save_bar = tk.Frame(outer, bg=THEME["bg_card"], highlightthickness=1, highlightbackground=THEME["border"], padx=16, pady=10)
+        save_bar.pack(fill="x")
+        self.settings_feedback_lbl = tk.Label(save_bar, text="All settings loaded.", font=("Segoe UI", 9), bg=THEME["bg_card"], fg=THEME["fg_secondary"])
+        self.settings_feedback_lbl.pack(side="left")
+
+        ttk.Button(save_bar, text="💾 Save All Settings", style="Primary.TButton", command=self.save_settings).pack(side="right")
+        ttk.Button(save_bar, text="↺ Restore Safe Defaults", command=self.restore_default_settings).pack(side="right", padx=8)
+
+        self._sync_mode_ui_state()
+
+    def _sync_mode_ui_state(self):
+        if not hasattr(self, "mode_var"):
+            return
+        is_serial = self.mode_var.get() == "serial"
+        try:
+            self.com_entry.configure(state="normal" if is_serial else "disabled")
+            self.port_entry.configure(state="disabled" if is_serial else "normal")
+        except Exception:
+            pass
+
+    def _toggle_api_key_visibility(self):
+        self._key_visible = not getattr(self, "_key_visible", False)
+        self.api_key_entry.configure(show="" if self._key_visible else "•")
+        self.toggle_key_btn.configure(text="Hide" if self._key_visible else "Show")
+
+    def _update_webhook_url_preview(self):
+        lbl = getattr(self, "webhook_url_label", None)
+        if lbl is None:
+            return
+        port = self.port_entry.get().strip() or "5000"
+        ip = detect_lan_ip()
+        lbl.config(text=f"POST http://{ip}:{port}/vfcash")
+
+    def copy_webhook_url(self):
+        port = self.port_entry.get().strip() or "5000"
+        url = f"http://{detect_lan_ip()}:{port}/vfcash"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            self.settings_feedback_lbl.config(text=f"Copied webhook URL: {url}", fg=THEME["primary"])
+        except Exception:
+            pass
+
+    def build_pairing_uri(self):
+        port = self.port_entry.get().strip() if hasattr(self, "port_entry") else str(self.settings.get("flask_port", "5000"))
+        port = port or "5000"
+        key = self.api_key_entry.get().strip() if hasattr(self, "api_key_entry") else str(self.settings.get("api_key", ""))
+        url = f"http://{detect_lan_ip()}:{port}/vfcash"
+        return f"ewpos://pair?url={url}&key={key}"
+
+    def copy_android_pairing_code(self):
+        uri = self.build_pairing_uri()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(uri)
+            if hasattr(self, "settings_feedback_lbl"):
+                self.settings_feedback_lbl.config(
+                    text="✓ Copied Android Pairing Code! Send it to your phone and tap 'Paste Pairing Code' in the Companion App.",
+                    fg=THEME["success_fg"],
+                )
+        except Exception:
+            pass
+
+    def copy_api_key(self):
+        key = self.api_key_entry.get().strip()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(key)
+            self.settings_feedback_lbl.config(text="Copied API key to clipboard.", fg=THEME["primary"])
+        except Exception:
+            pass
+
+    def scan_com_ports(self):
+        ports = []
+        try:
+            from serial.tools import list_ports
+            ports = [p.device for p in list_ports.comports()]
+        except Exception:
+            ports = []
+        if ports:
+            self.com_entry["values"] = ports
+            self.com_entry.set(ports[0])
+            if hasattr(self, "settings_feedback_lbl"):
+                self.settings_feedback_lbl.config(text=f"Detected COM ports: {', '.join(ports)}", fg=THEME["success_fg"])
+        else:
+            self.com_entry["values"] = ["COM1", "COM2", "COM3", "COM4", "COM5", "COM6"]
+            if hasattr(self, "settings_feedback_lbl"):
+                self.settings_feedback_lbl.config(text="No active USB serial ports detected; showing COM1..COM6.", fg=THEME["warning_fg"])
+
+    def reset_wallet_baselines(self):
+        if not messagebox.askyesno(
+            "Reset Wallet Baselines",
+            "Clear stored balance baselines for all wallets?\n\n"
+            "The next verified incoming SMS for each wallet will establish the new starting balance.",
+        ):
+            return
+        with self.state_lock:
+            self.security_db["balances"] = {}
+            self.save_security_db()
+        self.update_totals_display()
+        if hasattr(self, "settings_feedback_lbl"):
+            self.settings_feedback_lbl.config(text="✓ Wallet balance baselines reset.", fg=THEME["success_fg"])
+
+    def restore_default_settings(self):
+        if not messagebox.askyesno(
+            "Restore Safe Defaults",
+            "Restore all settings and receipt layout to safe defaults?\n(Your current API key and transaction history will be kept.)",
+        ):
+            return
+        current_key = self.api_key_entry.get().strip() if hasattr(self, "api_key_entry") else self.settings.get("api_key")
+        self.settings = self.default_settings_dict(api_key=current_key)
+        atomic_write_json(CONFIG_FILE, self.settings)
+        messagebox.showinfo("Defaults Restored", "Safe default settings saved. Restart or re-open tabs to refresh all fields.")
+
+    def save_settings(self, silent=False):
+        # Validate numeric & hex settings upfront before saving (Error Prevention UX)
+        if hasattr(self, "mode_var"):
+            port_val = self.port_entry.get().strip()
+            try:
+                p_num = int(port_val)
+                if not (1 <= p_num <= 65535):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid Port", "Wi-Fi Port must be an integer between 1 and 65535.")
+                return False
+
+            try:
+                min_a = float(self.min_amount_entry.get().strip())
+                max_a = float(self.max_amount_entry.get().strip())
+                if min_a < 0 or max_a <= 0 or min_a > max_a:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid Amount Limits", "Min and Max allowed amounts must be valid positive numbers (Min <= Max).")
+                return False
+
+            try:
+                int(self.printer_vid_entry.get().strip(), 16)
+                int(self.printer_pid_entry.get().strip(), 16)
+            except ValueError:
+                messagebox.showerror("Invalid Printer IDs", "Printer Vendor ID (VID) and Product ID (PID) must be valid hexadecimal numbers (e.g. 04b8 and 0202).")
+                return False
+
+            enabled_wallets = [w for w, var in self.wallet_vars.items() if var.get()]
+            if not enabled_wallets:
+                messagebox.showerror("No Wallets Selected", "Enable at least one wallet provider in Section 2.")
+                return False
+
+            rcpt_cfg = self._current_receipt_cfg()
+            updated = dict(self.settings)
+            updated.update({
+                "mode": self.mode_var.get(),
+                "com_port": self.com_entry.get().strip().upper() or "COM3",
+                "serial_baud": self.baud_var.get().strip() or "9600",
+                "serial_poll_sec": self.poll_entry.get().strip() or "3",
+                "delete_sim_sms": self.delete_sim_var.get(),
+                "flask_port": port_val,
+                "api_key": self.api_key_entry.get().strip() or secrets.token_hex(16),
+                "webhook_max_attempts": self.max_attempts_entry.get().strip() or "5",
+                "webhook_ban_minutes": self.ban_minutes_entry.get().strip() or "5",
+                "enabled_wallets": enabled_wallets,
+                "extra_senders": self.extra_senders_entry.get().strip(),
+                "allow_non_phone_deposits": self.allow_deposits_var.get(),
+                "require_balance": self.require_balance_var.get(),
+                "balance_tolerance": self.tolerance_entry.get().strip() or "0.10",
+                "min_amount": self.min_amount_entry.get().strip(),
+                "max_amount": self.max_amount_entry.get().strip(),
+                "auto_approve_enabled": self.auto_enabled_var.get(),
+                "auto_approve_max": self.auto_max_entry.get().strip() or "1000",
+                "balance_verify_enabled": self.verify_enabled_var.get(),
+                "verify_require_arm": self.verify_arm_var.get(),
+                "arm_duration_sec": self.arm_duration_entry.get().strip() or "180",
+                "notifications_enabled": self.notifications_var.get(),
+                "sheets_enabled": self.sheets_enabled_var.get(),
+                "sheet_name": self.sheet_name_entry.get().strip() or "VFCash_Log",
+                "printer_vid": self.printer_vid_entry.get().strip(),
+                "printer_pid": self.printer_pid_entry.get().strip(),
+                "auto_print_enabled": self.auto_print_var.get() if hasattr(self, "auto_print_var") else True,
+                "print_on_review": self.print_review_var.get() if hasattr(self, "print_review_var") else True,
+                "receipt_copies": self.receipt_copies_var.get() if hasattr(self, "receipt_copies_var") else "1",
+                "receipt_cut": self.receipt_cut_var.get() if hasattr(self, "receipt_cut_var") else True,
+            })
+            updated.update(rcpt_cfg)
+            self.settings = updated
+
+        try:
+            atomic_write_json(CONFIG_FILE, self.settings)
+            self._cached_sheet = None  # force Sheets reconnect if sheet_name changed
+            logger.info("Settings saved and secured.")
+            if hasattr(self, "settings_feedback_lbl"):
+                self.settings_feedback_lbl.config(
+                    text=f"✓ Settings saved at {datetime.now().strftime('%H:%M:%S')}",
+                    fg=THEME["success_fg"],
+                )
+            self._refresh_receipt_preview()
+            if not silent:
+                messagebox.showinfo("Done", "Settings saved successfully.")
+            return True
+        except Exception as e:
+            logger.error(f"Error saving settings: {e}", exc_info=True)
+            return False
 
     def generate_new_key(self):
         new_key = secrets.token_hex(16)
         self.api_key_entry.delete(0, tk.END)
         self.api_key_entry.insert(0, new_key)
         logger.info("New API key generated.")
+        if hasattr(self, "settings_feedback_lbl"):
+            self.settings_feedback_lbl.config(text="New random API key generated. Click 'Save All Settings' to apply.", fg=THEME["warning_fg"])
 
+    # ==========================================
+    # 7. Core Financial State Machine & SMS Processing
+    # ==========================================
     def check_daily_reset(self):
         now_str = datetime.now().strftime("%Y-%m-%d")
         if self.current_date_str != now_str:
@@ -554,17 +1970,20 @@ class EWalletsPOSApp:
             self.update_totals_display()
 
     def daily_tick(self):
-        # midnight reset even when no transaction arrives and nobody restarts the program
-        try: self.check_daily_reset()
-        except Exception as e: logger.error(f"daily_tick: {e}")
+        try:
+            self.check_daily_reset()
+        except Exception as e:
+            logger.error(f"daily_tick: {e}")
         self.root.after(60000, self.daily_tick)
 
     def load_history_to_dashboard(self):
-        if not os.path.exists(BACKUP_FILE): return
-        
+        if not os.path.exists(BACKUP_FILE):
+            self._refresh_empty_state()
+            return
+
         self.check_daily_reset()
         self.daily_totals = {}
-        
+
         try:
             with open(BACKUP_FILE, "r", encoding="utf-8-sig") as f:
                 reader = csv.reader(f)
@@ -572,89 +1991,130 @@ class EWalletsPOSApp:
                 for row in reader:
                     if len(row) >= 6:
                         status = row[6] if len(row) > 6 else "OK"
-                        tag = 'review' if self._needs_review(status) else 'ok'
-                        
-                        # Apply current filter
-                        selected_wallet = self.filter_var.get().upper()
-                        wallet = row[2].upper()
-                        if selected_wallet == "ALL" or selected_wallet in wallet:
+                        tag = "review" if self._needs_review(status) else "ok"
+
+                        if self._row_matches_filters(row):
                             self._insert_row(row, tag)
-                            
-                        # Calculate totals for today
-                        if row[0] == self.current_date_str and tag == 'ok':
+
+                        if row[0] == self.current_date_str and tag == "ok":
                             try:
                                 amt = float(row[4])
                                 w_name = row[2]
                                 self.daily_totals[w_name] = self.daily_totals.get(w_name, 0.0) + amt
-                            except: pass
+                            except Exception:
+                                pass
             self.update_totals_display()
         except Exception as e:
             logger.error(f"Error reading backup for dashboard: {e}", exc_info=True)
 
-    def add_transaction_to_ui(self, date, time_str, wallet, txn_id, amount, sender, status, needs_review):
+    def add_transaction_to_ui(self, date, time_str, wallet, txn_id, amount, sender, status, needs_review, sender_name=""):
         self.check_daily_reset()
-        
-        tag = 'review' if needs_review else 'ok'
-        
-        # Insert only if matches filter
-        selected_wallet = self.filter_var.get().upper()
-        if selected_wallet == "ALL" or selected_wallet in wallet.upper():
-            self._insert_row((date, time_str, wallet, txn_id, amount, sender, status), tag)
-            
+        tag = "review" if needs_review else "ok"
+        full_row = (date, time_str, wallet, txn_id, amount, sender, status, sender_name)
+
+        if self._row_matches_filters(full_row):
+            self._insert_row(full_row, tag)
+
         if not needs_review:
             self.daily_totals[wallet] = self.daily_totals.get(wallet, 0.0) + float(amount)
-            self.update_totals_display()
+        self.update_totals_display()
 
-    # ==========================================
-    # Balance-reply verification
-    # ==========================================
+    def _balance_tolerance(self):
+        try:
+            t = float(self.settings.get("balance_tolerance", 0.1))
+            return max(0.0, min(10.0, t))
+        except (TypeError, ValueError):
+            return 0.1
+
+    def _resolve_canonical_sender(self, sender_id):
+        """Validates sender against strict alphanumeric wallet whitelist (never accepts phone numbers)."""
+        raw = decode_ucs2_hex(sender_id).strip().upper()
+        if not raw or re.fullmatch(r"[\+\d\s\-]+", raw):
+            return None
+
+        default_allowed = {
+            "VF-CASH", "ORANGE CASH", "ORANGECASH",
+            "ETISALAT CASH", "ETISALATCASH", "E-CASH", "E& MONEY", "E&MONEY",
+            "WE PAY", "WEPAY",
+        }
+        extra_csv = str(self.settings.get("extra_senders", "")).strip()
+        extra_set = set()
+        if extra_csv:
+            for item in extra_csv.split(","):
+                cleaned = item.strip().upper()
+                if cleaned and not re.fullmatch(r"[\+\d\s\-]+", cleaned):
+                    extra_set.add(cleaned)
+
+        if raw not in default_allowed and raw not in extra_set:
+            return None
+
+        canonical = WALLET_ALIASES.get(raw, raw)
+        enabled = self.settings.get("enabled_wallets")
+        if isinstance(enabled, list) and canonical in CANONICAL_WALLETS and canonical not in enabled:
+            return None
+        return canonical
+
     def arm_verify(self):
-        self.verify_armed_until = time.time() + 180
-        self.verify_label.config(text="Waiting for balance reply (3 min)...", foreground="orange")
-        self.root.after(181000, self._refresh_verify_label)
+        try:
+            dur = max(30, min(900, int(self.settings.get("arm_duration_sec", 180))))
+        except (TypeError, ValueError):
+            dur = 180
+        self.verify_armed_until = time.time() + dur
+        mins = max(1, round(dur / 60))
+        self.verify_label.config(text=f"Waiting for balance reply ({mins} min)...", foreground=THEME["warning_fg"])
+        self.root.after((dur + 1) * 1000, self._refresh_verify_label)
 
     def _refresh_verify_label(self):
-        if time.time() > self.verify_armed_until and self.verify_label.cget("text").startswith("Waiting"):
-            self.verify_label.config(text="", foreground="gray")
+        try:
+            if time.time() > self.verify_armed_until and str(self.verify_label.cget("text")).startswith("Waiting"):
+                self.verify_label.config(text="", foreground=THEME["fg_secondary"])
+        except Exception:
+            pass
 
     def _handle_balance_sms(self, wallet_raw, text):
         """Runs on the receiver thread. Validates the reply, then schedules the decision on the UI thread."""
         if not self.settings.get("balance_verify_enabled", True):
             return
         wallet = WALLET_ALIASES.get(wallet_raw, wallet_raw)
+        norm_text = normalize_sms_text(text)
         m = None
         for rx in BALANCE_RES:
-            m = rx.search(text)
-            if m: break
+            m = rx.search(norm_text)
+            if m:
+                break
         if not m:
             return
-        try: balance = float(m.group(1).replace(",", ""))
-        except ValueError: return
+        try:
+            balance = float(m.group(1).replace(",", ""))
+        except ValueError:
+            return
         if not (0 <= balance <= 100000000):
             return
         now = time.time()
         if self.settings.get("verify_require_arm", False) and now > self.verify_armed_until:
             logger.info(f"Balance reply from {wallet} ignored: 'Expect balance check' was not pressed.")
             return
-        # freshness: the reply carries its own timestamp ("Trx date: 28-11-26 23:12")
-        dm = re.search(r"Trx\s*date\s*[:：]?\s*(\d{1,2}-\d{1,2}-\d{2,4}\s+\d{1,2}:\d{2})", text, re.IGNORECASE)
+        dm = re.search(r"Trx\s*date\s*[:：]?\s*(\d{1,2}-\d{1,2}-\d{2,4}\s+\d{1,2}:\d{2})", norm_text, re.IGNORECASE)
         if dm:
             stamp = None
             for fmt in ("%d-%m-%y %H:%M", "%d-%m-%Y %H:%M"):
-                try: stamp = datetime.strptime(dm.group(1), fmt); break
-                except ValueError: pass
+                try:
+                    stamp = datetime.strptime(dm.group(1), fmt)
+                    break
+                except ValueError:
+                    pass
             if stamp is not None:
                 age = (datetime.now() - stamp).total_seconds()
                 if age > VERIFY_MAX_AGE_SEC or age < -300:
                     logger.warning(f"Balance reply from {wallet} ignored: stale/odd timestamp ({dm.group(1)}).")
                     return
-        tm = re.search(r"Trx\s*ID\s*[:：]?\s*(\d{6,20})", text, re.IGNORECASE)
+        tm = re.search(r"(?:Trx\s*ID|رقم\s*العملية)\s*[:：]?\s*(\d{6,20})", norm_text, re.IGNORECASE)
         with self.state_lock:
             if tm:
                 key = f"BAL_{wallet}_{tm.group(1)}"
-                if key in self.security_db["processed_ids"]:
-                    return                                  # same reply twice
-                self.security_db["processed_ids"].append(key)
+                if self._has_seen_txn_durable(key):
+                    return
+                self._record_seen_txn_durable(key)
                 self.save_security_db()
             self.recent_balance_msgs = [x for x in self.recent_balance_msgs if now - x[0] <= VERIFY_WINDOW_SEC] + [(now, wallet, balance)]
         logger.info(f"Balance reply accepted for {wallet}: {balance}")
@@ -663,13 +2123,21 @@ class EWalletsPOSApp:
     def _apply_verified_balance(self, wallet, balance):
         """UI thread. The balance is trusted only if no different balance for the same wallet arrived meanwhile."""
         now = time.time()
-        if any(w == wallet and now - t <= VERIFY_WINDOW_SEC and abs(b - balance) > 0.1 for t, w, b in self.recent_balance_msgs):
+        tol = self._balance_tolerance()
+        if any(w == wallet and now - t <= VERIFY_WINDOW_SEC and abs(b - balance) > tol for t, w, b in self.recent_balance_msgs):
             logger.warning(f"CONFLICTING balance replies for {wallet}: nothing approved.")
-            try: messagebox.showwarning("Balance conflict", f"Two different balance messages arrived for {wallet}.\nNothing was approved - check the wallet yourself.")
-            except Exception: pass
+            try:
+                messagebox.showwarning(
+                    "Balance conflict",
+                    f"Two different balance messages arrived for {wallet}.\nNothing was approved - check the wallet yourself.",
+                )
+            except Exception:
+                pass
             return
-        try: cap = float(self.settings.get("auto_approve_max", 1000))
-        except (TypeError, ValueError): cap = 0.0
+        try:
+            cap = float(self.settings.get("auto_approve_max", 1000))
+        except (TypeError, ValueError):
+            cap = 0.0
         approved, note = [], ""
         with self.state_lock:
             db = self.security_db
@@ -677,19 +2145,32 @@ class EWalletsPOSApp:
             base_seq = db["balance_seq"].get(wallet, -1)
             target = None
             for tid, rec in sorted(pend.items(), key=lambda kv: kv[1].get("seq", 0), reverse=True):
-                if (rec.get("wallet") == wallet and "amount" in rec and "prev" in rec and rec.get("seq", 0) > base_seq
-                        and abs(rec["balance"] - balance) <= 0.1):
+                if (
+                    rec.get("wallet") == wallet
+                    and "amount" in rec
+                    and "prev" in rec
+                    and rec.get("seq", 0) > base_seq
+                    and abs(rec["balance"] - balance) <= tol
+                ):
                     target = (tid, rec)
                     break
             if target is not None:
                 chain, cur = [target], target[1]
-                while True:        # walk back through the payments that lead up to this balance
+                while True:
                     nxt = None
                     for tid, rec in pend.items():
-                        if (rec.get("wallet") == wallet and "amount" in rec and "prev" in rec and rec.get("seq", 0) < cur.get("seq", 0)
-                                and rec.get("seq", 0) > base_seq and abs(rec["balance"] - cur["prev"]) <= 0.1 and all(tid != c[0] for c in chain)):
+                        if (
+                            rec.get("wallet") == wallet
+                            and "amount" in rec
+                            and "prev" in rec
+                            and rec.get("seq", 0) < cur.get("seq", 0)
+                            and rec.get("seq", 0) > base_seq
+                            and abs(rec["balance"] - cur["prev"]) <= tol
+                            and all(tid != c[0] for c in chain)
+                        ):
                             nxt = (tid, rec)
-                    if nxt is None: break
+                    if nxt is None:
+                        break
                     chain.insert(0, nxt)
                     cur = nxt[1]
                 if cap <= 0 or any(rec["amount"] > cap for _, rec in chain):
@@ -703,49 +2184,55 @@ class EWalletsPOSApp:
                         db["balances"][wallet] = rec["balance"]
                         db["balance_seq"][wallet] = rec["seq"]
                         if self.settings.get("sheets_enabled", False):
-                            self.sheets_queue.append([rec.get("date", ""), rec.get("time", ""), wallet, tid, rec["amount"], rec.get("sender", ""), "VERIFIED BY BALANCE"])
+                            self.sheets_queue.append([
+                                rec.get("date", ""), rec.get("time", ""), wallet, tid,
+                                rec["amount"], rec.get("sender", ""), "VERIFIED BY BALANCE",
+                            ])
                         approved.append((tid, rec))
                         logger.info(f"Verified by real balance {balance}: approved {tid} ({rec['amount']} EGP)")
             else:
                 base = db["balances"].get(wallet)
-                if base is None or abs(base - balance) > 0.1:
+                if base is None or abs(base - balance) > tol:
                     db["seq"] += 1
-                    db["balances"][wallet] = balance          # trusted new starting point
+                    db["balances"][wallet] = balance
                     db["balance_seq"][wallet] = db["seq"]
                     note = "balance baseline refreshed"
                     logger.info(f"Baseline of {wallet} refreshed to {balance} from a balance reply.")
                 else:
                     note = "balance matches"
             self.save_security_db()
-        
+
         ids = {tid for tid, _ in approved}
         for i, r in list(self.rows_by_iid.items()):
             if len(r) > 3 and r[3] in ids:
-                nr = tuple(list(r[:6]) + ["OK (Verified by balance)"])
-                self.tree.item(i, values=nr, tags=('ok',))
+                nr = tuple(list(r[:6]) + ["OK (Verified by balance)"] + list(r[7:]))
+                self.tree.item(i, values=nr, tags=("ok",))
                 self.rows_by_iid[i] = nr
         self.check_daily_reset()
         for tid, rec in approved:
             if rec.get("date") == self.current_date_str:
                 self.daily_totals[wallet] = self.daily_totals.get(wallet, 0.0) + float(rec["amount"])
-        if approved:
-            self.update_totals_display()
+        self.update_totals_display()
         self.verify_armed_until = 0.0
         summary = f"{wallet}: {balance} EGP - " + (f"{len(approved)} transaction(s) verified" if approved else note or "ok")
-        self.verify_label.config(text="Verified: " + summary, foreground="green" if approved else "gray")
-        try: notification.notify(title="Balance verified", message=summary, app_name="E-Wallets POS", timeout=8)
-        except Exception: pass
+        self.verify_label.config(text="Verified: " + summary, foreground=THEME["success_fg"] if approved else THEME["fg_secondary"])
+        if self.settings.get("notifications_enabled", True):
+            try:
+                notification.notify(title="Balance verified", message=summary, app_name="E-Wallets POS", timeout=8)
+            except Exception:
+                pass
 
     def _auto_approve_chain(self, wallet):
-        """After a cashier approval moved the baseline, approve the pending payments that follow it
-        directly (their 'previous balance' equals the baseline), one after another, as long as each one
-        is within the auto-approve limit. Must be called with state_lock held. Returns approved items."""
+        """After a cashier approval moved the baseline, approve pending payments chained directly to it."""
         if not self.settings.get("auto_approve_enabled", True):
             return []
-        try: cap = float(self.settings.get("auto_approve_max", 1000))
-        except (TypeError, ValueError): cap = 0.0
+        try:
+            cap = float(self.settings.get("auto_approve_max", 1000))
+        except (TypeError, ValueError):
+            cap = 0.0
         if cap <= 0:
             return []
+        tol = self._balance_tolerance()
         db, done = self.security_db, []
         while True:
             base = db["balances"].get(wallet)
@@ -754,21 +2241,26 @@ class EWalletsPOSApp:
                 break
             cand = None
             for tid, rec in sorted(db["pending_balances"].items(), key=lambda kv: kv[1].get("seq", 0)):
-                if rec.get("wallet") != wallet or rec.get("seq", 0) <= base_seq: continue
-                if "prev" not in rec or "amount" not in rec: continue      # old-format record: cashier only
-                if abs(rec["prev"] - base) <= 0.1 and rec["amount"] <= cap:
+                if rec.get("wallet") != wallet or rec.get("seq", 0) <= base_seq:
+                    continue
+                if "prev" not in rec or "amount" not in rec:
+                    continue
+                if abs(rec["prev"] - base) <= tol and rec["amount"] <= cap:
                     cand = (tid, rec)
                     break
             if cand is None:
                 break
             tid, rec = cand
             if not self.update_csv_status(tid, "OK (Auto-approved)"):
-                break                                                       # leave it for the cashier
+                break
             db["pending_balances"].pop(tid, None)
             db["balances"][wallet] = rec["balance"]
             db["balance_seq"][wallet] = rec["seq"]
             if self.settings.get("sheets_enabled", False):
-                self.sheets_queue.append([rec.get("date", ""), rec.get("time", ""), wallet, tid, rec["amount"], rec.get("sender", ""), "AUTO-APPROVED (chained)"])
+                self.sheets_queue.append([
+                    rec.get("date", ""), rec.get("time", ""), wallet, tid,
+                    rec["amount"], rec.get("sender", ""), "AUTO-APPROVED (chained)",
+                ])
             logger.info(f"Auto-approved {tid} ({rec['amount']} EGP): chained to the approved balance of {wallet}.")
             done.append((tid, rec))
         return done
@@ -783,59 +2275,68 @@ class EWalletsPOSApp:
         if not row:
             messagebox.showwarning("Warning", "Could not read the selected row.")
             return
-        row = list(row) + ["OK"] * (7 - len(row))
-        date, time_str, wallet, txn_id, amount, sender, status = row[:7]
-        
+        padded = list(row)
+        while len(padded) < 8:
+            padded.append("OK" if len(padded) == 6 else "")
+        date, time_str, wallet, txn_id, amount, sender, status, s_name = padded[:8]
+
         if not self._needs_review(status):
             messagebox.showinfo("Info", "This transaction does not need review or is already approved.")
             return
-        if not messagebox.askyesno("Approve", f"هل قمت فعلاً بمراجعة الرصيد الحقيقي من تطبيق المحفظة؟\nDid you check the REAL balance in the wallet app?\n\n{wallet}  {amount} EGP\nTxn: {txn_id}" + ("\n\n(Following chained transactions within the auto-approve limit will be approved automatically.)" if self.settings.get("auto_approve_enabled", True) else "")):
+        prompt = (
+            "هل قمت فعلاً بمراجعة الرصيد الحقيقي من تطبيق المحفظة؟\n"
+            "Did you check the REAL balance in the wallet app?\n\n"
+            f"{wallet}  {amount} EGP\nTxn: {txn_id}"
+        )
+        if self.settings.get("auto_approve_enabled", True):
+            prompt += "\n\n(Following chained transactions within the auto-approve limit will be approved automatically.)"
+        if not messagebox.askyesno("Approve", prompt):
             return
-            
+
         new_status = "OK (Approved)"
         with self.state_lock:
-            # file first: if it can't be written (e.g. open in Excel) nothing else changes
             if not self.update_csv_status(txn_id, new_status):
                 messagebox.showerror("Error", "Could not update the backup CSV (is it open in another program?). Nothing was changed.")
                 return
-            
+
             pend = self.security_db["pending_balances"].pop(txn_id, None)
             if pend is not None:
                 if not isinstance(pend, dict):
                     pend = {"balance": float(pend), "seq": 0}
-                # never let an older approval roll the baseline back behind a newer one
                 if pend.get("seq", 0) > self.security_db["balance_seq"].get(wallet, -1):
                     self.security_db["balances"][wallet] = pend["balance"]
                     self.security_db["balance_seq"][wallet] = pend.get("seq", 0)
                     logger.info(f"Balance baseline of {wallet} set from approved txn {txn_id}.")
-            
+
             if self.settings.get("sheets_enabled", False):
                 self.sheets_queue.append([date, time_str, wallet, txn_id, amount, sender, "APPROVED BY CASHIER"])
             auto_done = self._auto_approve_chain(wallet)
             self.save_security_db()
-        
-        new_row = (date, time_str, wallet, txn_id, amount, sender, new_status)
-        self.tree.item(iid, values=new_row, tags=('ok',))
+
+        new_row = (date, time_str, wallet, txn_id, amount, sender, new_status, s_name)
+        self.tree.item(iid, values=new_row, tags=("ok",))
         self.rows_by_iid[iid] = tuple(str(v) for v in new_row)
-        
+
         self.check_daily_reset()
         if date == self.current_date_str:
             self.daily_totals[wallet] = self.daily_totals.get(wallet, 0.0) + float(amount)
-            self.update_totals_display()
-        
-        # reflect the auto-approved ones in the table and in today's totals
+
         auto_ids = {tid: rec for tid, rec in auto_done}
         for i, r in list(self.rows_by_iid.items()):
             if len(r) > 3 and r[3] in auto_ids:
-                nr = tuple(list(r[:6]) + ["OK (Auto-approved)"])
-                self.tree.item(i, values=nr, tags=('ok',))
+                nr = tuple(list(r[:6]) + ["OK (Auto-approved)"] + list(r[7:]))
+                self.tree.item(i, values=nr, tags=("ok",))
                 self.rows_by_iid[i] = nr
         for tid, rec in auto_done:
             if rec.get("date") == self.current_date_str:
                 self.daily_totals[wallet] = self.daily_totals.get(wallet, 0.0) + float(rec["amount"])
-        if auto_done:
-            self.update_totals_display()
-        
+        self.update_totals_display()
+        self._on_tree_select()
+
+        # If shop chose not to print REVIEW receipts until approved, print the approved receipt now
+        if self.settings.get("auto_print_enabled", True) and not self.settings.get("print_on_review", True):
+            self.print_receipt(wallet, amount, sender, txn_id, date, time_str, False, is_reprint=False, sender_name=s_name)
+
         logger.info(f"Transaction {txn_id} approved by cashier (+{len(auto_done)} auto-approved).")
         extra = f"\n+ {len(auto_done)} chained transaction(s) auto-approved." if auto_done else ""
         messagebox.showinfo("Done", f"Transaction {txn_id} approved.{extra}")
@@ -845,158 +2346,247 @@ class EWalletsPOSApp:
         if not selected_item:
             messagebox.showwarning("Warning", "Select a transaction from the list first.")
             return
-            
+
         row = self.rows_by_iid.get(selected_item[0])
         if not row:
             messagebox.showwarning("Warning", "Could not read the selected row.")
             return
-        row = list(row) + ["OK"] * (7 - len(row))
-        date, time_str, wallet, txn_id, amount, sender, status = row[:7]
+        padded = list(row)
+        while len(padded) < 8:
+            padded.append("OK" if len(padded) == 6 else "")
+        date, time_str, wallet, txn_id, amount, sender, status, s_name = padded[:8]
         needs_review = self._needs_review(status)
-        
+
         logger.info(f"Manual reprint triggered for txn: {txn_id}")
-        self.print_receipt(wallet, amount, sender, txn_id, date, time_str, needs_review, is_reprint=True)
+        self.print_receipt(wallet, amount, sender, txn_id, date, time_str, needs_review, is_reprint=True, sender_name=s_name)
 
     def process_sms(self, sender_id, sms_text):
-        if not isinstance(sender_id, str) or not isinstance(sms_text, str): return
-        sender_upper = sender_id.strip().upper()
-        allowed_senders = ["VF-CASH", "ORANGE CASH", "ORANGECASH", "ETISALAT CASH", "ETISALATCASH", "E-CASH", "WE PAY", "WEPAY"]
-        
-        if sender_upper not in allowed_senders: return
-        if not re.search(r"(استلام|استلمت|إيداع|received|added)", sms_text, re.IGNORECASE):
-            self._handle_balance_sms(sender_upper, sms_text)    # not a payment: maybe the reply to a balance check
+        if not isinstance(sender_id, str) or not isinstance(sms_text, str):
+            return
+        canonical_wallet = self._resolve_canonical_sender(sender_id)
+        if not canonical_wallet:
             return
 
-        amount_match = re.search(r"(?:مبلغ|Amount)\s*[:=]?\s*([\d\.]+)", sms_text, re.IGNORECASE)
-        balance_match = re.search(r"(?:رصيدك|رصيد|Balance)[^\d]*([\d\.]+)", sms_text, re.IGNORECASE)
-        phone_match = re.search(r"(?:رقم|من|from)[^\d]*([0-9]{11})", sms_text, re.IGNORECASE)
-        trans_match = re.search(r"(?:عملية|Transaction|Txn)[^\d]*(\d{6,20})", sms_text, re.IGNORECASE)
-        
-        if not (amount_match and phone_match and trans_match):
-            logger.warning(f"Ignored SMS, missing fields from {sender_upper}")
+        decoded_sms = decode_ucs2_hex(sms_text)
+        norm_sms = normalize_sms_text(decoded_sms)
+
+        if not re.search(r"(استلام|استلمت|إيداع|ايداع|received|added|deposited)", norm_sms, re.IGNORECASE):
+            self._handle_balance_sms(canonical_wallet, decoded_sms)
             return
-            
+
+        allow_deposits = bool(self.settings.get("allow_non_phone_deposits", True))
+        parsed = parse_payment_sms(decoded_sms, allow_non_phone_deposits=allow_deposits)
+        if not parsed:
+            logger.warning(f"Ignored SMS, missing fields from {canonical_wallet}")
+            return
+
         try:
-            added_amount = float(amount_match.group(1))
-            new_balance = float(balance_match.group(1)) if balance_match else 0.0
+            added_amount = float(parsed["amount_str"])
+            new_balance = float(parsed["balance_str"]) if parsed["has_balance"] else 0.0
         except ValueError as ve:
             logger.error(f"Blocked malformed values: {ve}")
             return
-        
-        # Max amount from settings
-        try: max_amt = float(self.settings.get("max_amount", 200000))
-        except: max_amt = 200000.0
-            
-        if not (0 < added_amount <= max_amt):
-            logger.warning(f"Amount out of bounds: {added_amount} (Max: {max_amt})")
+
+        try:
+            min_amt = float(self.settings.get("min_amount", 0.0))
+        except Exception:
+            min_amt = 0.0
+        try:
+            max_amt = float(self.settings.get("max_amount", 200000))
+        except Exception:
+            max_amt = 200000.0
+
+        if added_amount <= 0 or added_amount < min_amt or added_amount > max_amt:
+            logger.warning(f"Amount out of bounds: {added_amount} (Allowed: {min_amt}..{max_amt})")
             return
-            
-        sender_phone = phone_match.group(1)
-        raw_txn = trans_match.group(1)
-        sender_upper = WALLET_ALIASES.get(sender_upper, sender_upper)   # canonical wallet name
-        unique_txn_id = f"{sender_upper}_{raw_txn}"
-        
-        # check-and-record must be atomic, otherwise two parallel identical requests both pass the replay check
+
+        sender_phone = parsed["sender_phone"]
+        sender_name = parsed["sender_name"]
+        raw_txn = parsed["raw_txn"]
+        unique_txn_id = f"{canonical_wallet}_{raw_txn}"
+        tol = self._balance_tolerance()
+        req_balance = bool(self.settings.get("require_balance", REQUIRE_BALANCE)) and REQUIRE_BALANCE
+
         with self.state_lock:
-            if unique_txn_id in self.security_db["processed_ids"]:
+            if self._has_seen_txn_durable(unique_txn_id):
                 logger.warning(f"Blocked replay txn: {unique_txn_id}")
                 return
-                
+
             status_msg = "OK"
             needs_review = False
-            
-            prev_balance = self.security_db["balances"].get(sender_upper)
-            if new_balance > 0:
+
+            prev_balance = self.security_db["balances"].get(canonical_wallet)
+            if parsed["has_balance"] and new_balance > 0:
                 if prev_balance is not None:
                     expected = round(new_balance - added_amount, 2)
-                    if abs(prev_balance - expected) > 0.1:
+                    if abs(prev_balance - expected) > tol:
                         status_msg = "REVIEW (Balance mismatch)"
                         needs_review = True
-                        # does it continue a still-pending transaction? then the cashier should approve that one first
                         for rec in self.security_db["pending_balances"].values():
-                            if rec.get("wallet") == sender_upper and abs(rec.get("balance", 0) - expected) <= 0.1:
+                            if rec.get("wallet") == canonical_wallet and abs(rec.get("balance", 0) - expected) <= tol:
                                 status_msg = "REVIEW (Chained - approve oldest first)"
                                 break
-                        logger.warning(f"Balance mismatch on {sender_upper}! Expected: {expected}, Got: {new_balance}. Txn: {unique_txn_id}")
-            elif REQUIRE_BALANCE:
+                        logger.warning(
+                            f"Balance mismatch on {canonical_wallet}! Expected prev: {expected}, Tracked: {prev_balance}, Got new: {new_balance}. Txn: {unique_txn_id}"
+                        )
+            elif req_balance:
                 status_msg = "REVIEW (No balance in SMS)"
                 needs_review = True
-                logger.warning(f"No balance in SMS from {sender_upper}. Txn: {unique_txn_id}")
-                    
+                logger.warning(f"No balance in SMS from {canonical_wallet}. Txn: {unique_txn_id}")
+
             current_date = datetime.now().strftime("%Y-%m-%d")
             current_time = datetime.now().strftime("%H:%M:%S")
-            self.security_db["processed_ids"].append(unique_txn_id)
+            self._record_seen_txn_durable(unique_txn_id)
             self.security_db["seq"] += 1
             seq = self.security_db["seq"]
-            if new_balance > 0:
+            if parsed["has_balance"] and new_balance > 0:
                 if needs_review:
-                    # anti-poisoning: a suspicious balance does NOT become the baseline until the cashier approves it
                     pend = self.security_db["pending_balances"]
                     pend[unique_txn_id] = {
-                        "wallet": sender_upper, "balance": new_balance, "seq": seq,
+                        "wallet": canonical_wallet,
+                        "balance": new_balance,
+                        "seq": seq,
                         "amount": added_amount,
-                        # balance the wallet must have had before this payment (used for chain auto-approval)
                         "prev": round(new_balance - added_amount, 2),
-                        "date": current_date, "time": current_time, "sender": sender_phone}
+                        "date": current_date,
+                        "time": current_time,
+                        "sender": sender_phone,
+                        "sender_name": sender_name,
+                    }
                     for k in list(pend)[:-200]:
                         del pend[k]
                 else:
-                    self.security_db["balances"][sender_upper] = new_balance
-                    self.security_db["balance_seq"][sender_upper] = seq
-            
-            row_data = [current_date, current_time, sender_upper, unique_txn_id, added_amount, sender_phone, status_msg]
-            
+                    self.security_db["balances"][canonical_wallet] = new_balance
+                    self.security_db["balance_seq"][canonical_wallet] = seq
+
+            row_data = [current_date, current_time, canonical_wallet, unique_txn_id, added_amount, sender_phone, status_msg, sender_name]
+
             if self.settings.get("sheets_enabled", False):
-                self.sheets_queue.append(row_data)
+                self.sheets_queue.append(row_data[:7])
             self.save_security_db()
-        
-        try:
-            noti_title = f"⚠️ REVIEW: {added_amount} EGP" if needs_review else f"💰 {sender_upper}: {added_amount} EGP"
-            notification.notify(title=noti_title, message=f"Sender: {mask_phone(sender_phone)}\nTxn: {raw_txn}\n{status_msg}", app_name="E-Wallets POS", timeout=10)
-        except Exception as e:
-            logger.error(f"Notification error: {e}")
 
-        self.print_receipt(sender_upper, added_amount, sender_phone, unique_txn_id, current_date, current_time, needs_review)
+        if self.settings.get("notifications_enabled", True):
+            try:
+                noti_title = f"REVIEW: {added_amount} EGP" if needs_review else f"{canonical_wallet}: {added_amount} EGP"
+                name_line = f"\nName: {sender_name}" if sender_name else ""
+                notification.notify(
+                    title=noti_title,
+                    message=f"Sender: {mask_phone(sender_phone)}{name_line}\nTxn: {raw_txn}\n{status_msg}",
+                    app_name="E-Wallets POS",
+                    timeout=10,
+                )
+            except Exception as e:
+                logger.error(f"Notification error: {e}")
+
+        should_print = bool(self.settings.get("auto_print_enabled", True)) and (
+            not needs_review or bool(self.settings.get("print_on_review", True))
+        )
+        if should_print:
+            self.print_receipt(
+                canonical_wallet,
+                added_amount,
+                sender_phone,
+                unique_txn_id,
+                current_date,
+                current_time,
+                needs_review,
+                sender_name=sender_name,
+            )
         self.save_offline_backup(row_data)
-        
-        self.root.after(0, self.add_transaction_to_ui, current_date, current_time, sender_upper, unique_txn_id, added_amount, sender_phone, status_msg, needs_review)
 
-    def print_receipt(self, wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=False):
+        self.root.after(
+            0,
+            self.add_transaction_to_ui,
+            current_date,
+            current_time,
+            canonical_wallet,
+            unique_txn_id,
+            added_amount,
+            sender_phone,
+            status_msg,
+            needs_review,
+            sender_name,
+        )
+
+    def print_receipt(self, wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=False, sender_name=""):
+        parts = self.format_receipt_parts(
+            wallet_name, amount, sender, trans_id, date, time_str, needs_review, is_reprint=is_reprint, sender_name=sender_name
+        )
         try:
+            copies = max(1, min(3, int(self.settings.get("receipt_copies", 1))))
+        except (TypeError, ValueError):
+            copies = 1
+        do_cut = bool(self.settings.get("receipt_cut", True))
+
+        try:
+            if Usb is None:
+                raise RuntimeError(f"python-escpos unavailable: {_ESCPOS_IMPORT_ERROR}")
             vid = int(self.settings.get("printer_vid", "04b8"), 16)
             pid = int(self.settings.get("printer_pid", "0202"), 16)
-            
+
             p = Usb(vid, pid)
-            p.set(align='center', bold=True, double_width=True, double_height=True)
-            p.text("E-WALLET PAYMENT\n================\n\n")
-            
-            if is_reprint:
-                p.set(align='center', bold=True, double_width=False, double_height=False)
-                p.text("*** REPRINT ***\n\n")
-                
-            p.set(align='left', bold=False, double_width=False, double_height=False)
-            p.text(f"Wallet  : {wallet_name}\nAmount  : {amount} EGP\nSender  : {sender}\nTrans ID: {trans_id}\nDate    : {date} {time_str}\n\n")
-            
-            p.set(align='center', bold=True)
-            if needs_review:
-                p.text("--- NEEDS REVIEW ---\n")
-                p.text("CHECK APP BALANCE\n")
-            else:
-                p.text("--- PAID ---\n")
-                
-            p.cut()
+            for _ in range(1 if is_reprint else copies):
+                p.set(align="center", bold=True, double_width=True, double_height=True)
+                p.text(parts["shop_name"] + "\n")
+                p.set(align="center", bold=True, double_width=False, double_height=False)
+                p.text(parts["divider"] + "\n")
+                if parts["subtitle"]:
+                    p.set(align="center", bold=False)
+                    p.text(parts["subtitle"] + "\n")
+                p.text("\n")
+
+                if is_reprint:
+                    p.set(align="center", bold=True)
+                    p.text("*** REPRINT ***\n\n")
+
+                if parts["body_text"]:
+                    p.set(align="left", bold=False, double_width=False, double_height=False)
+                    p.text(parts["body_text"] + "\n\n")
+
+                p.set(align="center", bold=True)
+                p.text(parts["status_banner"] + "\n")
+
+                if parts["footer"]:
+                    p.set(align="center", bold=False)
+                    p.text("\n" + parts["footer"] + "\n")
+
+                if do_cut:
+                    p.cut()
             p.close()
             logger.info(f"Printed receipt for {trans_id} (Review: {needs_review}, Reprint: {is_reprint})")
         except Exception as e:
             logger.error(f"Printer failed on txn {trans_id}: {e}", exc_info=True)
-            self.root.after(0, messagebox.showwarning, "Printer Error", f"Failed to print receipt for {trans_id}!\nPlease check printer connection (VID/PID).")
+            self.root.after(
+                0,
+                messagebox.showwarning,
+                "Printer Error",
+                f"Failed to print receipt for {trans_id}!\nPlease check printer USB connection and VID/PID in Settings.",
+            )
 
     # ==========================================
-    # Phase 2: Robust Sheets Queue Worker
+    # 8. Background Workers (Sheets, Flask Webhook, Serial AT Modem)
     # ==========================================
     def start_sheets_worker(self):
         self.sheets_worker_running = True
         threading.Thread(target=self.sheets_worker_loop, daemon=True, name="SheetsWorker").start()
+
+    def _get_authorized_sheet(self, sheet_name):
+        if self._cached_sheet is not None and self._cached_sheet_name == sheet_name:
+            return self._cached_sheet
+        if hasattr(gspread, "service_account"):
+            try:
+                client = gspread.service_account(filename="credentials.json")
+                self._cached_sheet = client.open(sheet_name).sheet1
+                self._cached_sheet_name = sheet_name
+                return self._cached_sheet
+            except Exception:
+                pass
+        scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+        creds = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
+        client = gspread.authorize(creds)
+        self._cached_sheet = client.open(sheet_name).sheet1
+        self._cached_sheet_name = sheet_name
+        return self._cached_sheet
 
     def sheets_worker_loop(self):
         logger.info("Sheets background worker started.")
@@ -1004,83 +2594,116 @@ class EWalletsPOSApp:
             if not self.settings.get("sheets_enabled", False) or not self.sheets_queue:
                 time.sleep(5)
                 continue
-                
-            # Process one item
+
             with self.state_lock:
                 row_data = self.sheets_queue[0] if self.sheets_queue else None
             if row_data is None:
                 time.sleep(1)
                 continue
             try:
-                scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-                creds = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
-                client = gspread.authorize(creds)
                 sheet_name = self.settings.get("sheet_name", "VFCash_Log")
-                sheet = client.open(sheet_name).sheet1
-                sheet.append_row(row_data)
-                
+                sheet = self._get_authorized_sheet(sheet_name)
+                safe_row = [sanitize_csv_cell(x) for x in row_data]
+                sheet.append_row(safe_row)
+
                 logger.info(f"Successfully uploaded to Sheets: {row_data[3]}")
-                # Remove from queue only on success
                 with self.state_lock:
                     if self.sheets_queue and self.sheets_queue[0] is row_data:
                         self.sheets_queue.pop(0)
-                    self.save_security_db() # Persist the smaller queue
-                
+                    self.save_security_db()
             except Exception as e:
+                self._cached_sheet = None
                 logger.error(f"Sheets upload failed for {row_data[3]}, will retry later. Error: {e}")
-                time.sleep(15) # Wait before retrying
-                
-            time.sleep(1) # Small delay between successful uploads
+                time.sleep(15)
 
-    def setup_flask_routes(self):
-        @self.flask_app.route('/vfcash', methods=['POST'])
-        def webhook():
-            if not self.is_running:
-                return "Service Unavailable", 503
-            client_ip = request.remote_addr
-            now = time.time()
-            
+            time.sleep(1)
+
+    def _authenticate_webhook_json(self):
+        """Shared constant-time auth & IP brute-force limiter for /vfcash and /vfcash/ping.
+        Returns (data_dict, None) on success, or (None, (body, status_code)) on failure."""
+        if not self.is_running:
+            return None, ("Service Unavailable", 503)
+        client_ip = request.remote_addr or "unknown"
+        now = time.time()
+
+        try:
+            max_attempts = max(1, int(self.settings.get("webhook_max_attempts", 5)))
+        except (TypeError, ValueError):
+            max_attempts = 5
+        try:
+            ban_sec = max(30, int(float(self.settings.get("webhook_ban_minutes", 5)) * 60))
+        except (TypeError, ValueError):
+            ban_sec = 300
+
+        with self.state_lock:
+            for ip_k, until_t in list(self.ip_bans.items()):
+                if now >= until_t:
+                    del self.ip_bans[ip_k]
+            for ip_k, (_, rst_t) in list(self.ip_attempts.items()):
+                if now > rst_t:
+                    del self.ip_attempts[ip_k]
+
             if client_ip in self.ip_bans and now < self.ip_bans[client_ip]:
                 abort(429)
-                
-            attempts, reset_time = self.ip_attempts.get(client_ip, (0, now + 300))
-            if now > reset_time:
-                attempts, reset_time = 0, now + 300
-                
-            data = request.get_json(silent=True)
-            
-            if not isinstance(data, dict):
-                logger.warning(f"Invalid webhook payload from {client_ip}")
-                return "Bad Request", 400
-                
-            # encode: compare_digest raises TypeError on non-ASCII str (500 + attempt counter skipped)
-            expected_key = str(self.settings.get("api_key", "")).encode("utf-8")
-            provided_key = str(data.get("key", "")).encode("utf-8")
-            
-            if not expected_key or not hmac.compare_digest(expected_key, provided_key):
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            logger.warning(f"Invalid webhook payload from {client_ip}")
+            return None, ("Bad Request", 400)
+
+        expected_key = str(self.settings.get("api_key", "")).encode("utf-8")
+        provided_key = str(data.get("key", "")).encode("utf-8")
+
+        if not expected_key or not hmac.compare_digest(expected_key, provided_key):
+            with self.state_lock:
+                attempts, reset_time = self.ip_attempts.get(client_ip, (0, now + ban_sec))
+                if now > reset_time:
+                    attempts, reset_time = 0, now + ban_sec
                 attempts += 1
-                if attempts >= 5:
-                    self.ip_bans[client_ip] = now + 300
+                if attempts >= max_attempts:
+                    self.ip_bans[client_ip] = now + ban_sec
                 self.ip_attempts[client_ip] = (attempts, reset_time)
-                logger.warning(f"Auth failed from {client_ip}")
-                return "Unauthorized", 401
-                
-            if client_ip in self.ip_attempts:
-                del self.ip_attempts[client_ip]
-                
+            logger.warning(f"Auth failed from {client_ip}")
+            return None, ("Unauthorized", 401)
+
+        with self.state_lock:
+            self.ip_attempts.pop(client_ip, None)
+
+        return data, None
+
+    def setup_flask_routes(self):
+        @self.flask_app.route("/vfcash", methods=["POST"])
+        def webhook():
+            data, err = self._authenticate_webhook_json()
+            if err is not None:
+                return err
+
             sender = data.get("sender")
             msg = data.get("message")
-            
             if not isinstance(sender, str) or not isinstance(msg, str):
                 return "Bad Request", 400
-                
+
             self.process_sms(sender, msg)
             return "Success", 200
+
+        @self.flask_app.route("/vfcash/ping", methods=["POST"])
+        def webhook_ping():
+            data, err = self._authenticate_webhook_json()
+            if err is not None:
+                return err
+            device_name = str(data.get("device", "Android Companion"))[:64]
+            logger.info(f"Companion app ping OK from {request.remote_addr} ({device_name})")
+            enabled = self.settings.get("enabled_wallets", list(CANONICAL_WALLETS))
+            return self.flask_app.response_class(
+                response=json.dumps({"ok": True, "app": "E-Wallets Unified POS", "enabled_wallets": enabled}),
+                status=200,
+                mimetype="application/json",
+            )
 
     def start_android_listener(self, stop_event):
         try:
             port = int(self.settings.get("flask_port", 5000))
-            self.http_server = make_server('0.0.0.0', port, self.flask_app, threaded=True)
+            self.http_server = make_server("0.0.0.0", port, self.flask_app, threaded=True)
         except Exception as e:
             logger.error(f"Failed to start Flask: {e}", exc_info=True)
             self.root.after(0, messagebox.showerror, "Error", f"Could not start the server (port in use?):\n{e}")
@@ -1090,63 +2713,119 @@ class EWalletsPOSApp:
         try:
             self.http_server.serve_forever()
         finally:
-            try: self.http_server.server_close()
-            except Exception: pass
+            try:
+                self.http_server.server_close()
+            except Exception:
+                pass
             logger.info("Android server stopped.")
 
     def start_serial_listener(self, stop_event):
         logger.info(f"Starting Serial listener on {self.settings['com_port']}...")
         retry_delay = 5
-        
+
+        try:
+            baud = int(self.settings.get("serial_baud", 9600))
+        except (TypeError, ValueError):
+            baud = 9600
+        try:
+            poll_sec = max(1, int(float(self.settings.get("serial_poll_sec", 3))))
+        except (TypeError, ValueError):
+            poll_sec = 3
+
         while self.is_running and not stop_event.is_set():
             ser = None
             try:
-                ser = serial.Serial(self.settings["com_port"], 9600, timeout=2)
-                ser.write(b'AT+CMGF=1\r')
+                ser = serial.Serial(self.settings["com_port"], baud, timeout=2)
+                ser.write(b"AT+CMGF=1\r")
                 logger.info("Serial connection established.")
-                retry_delay = 5 # Reset delay on success
-                
+                retry_delay = 5
+
                 while self.is_running and not stop_event.is_set():
                     ser.write(b'AT+CMGL="REC UNREAD"\r')
-                    if stop_event.wait(2): break
-                    response = ser.read_all().decode('utf-8', errors='ignore')
-                    
-                    lines = response.split('\n')
-                    current_sender, current_sms = "", ""
-                    
-                    for line in lines:
-                        line = line.strip()
+                    if stop_event.wait(2):
+                        break
+                    raw_bytes = ser.read_all()
+                    response = raw_bytes.decode("utf-8", errors="ignore") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+
+                    lines = response.split("\n")
+                    current_sender, current_sms, current_idx = "", "", None
+                    processed_indices = []
+                    saw_final_ok = False
+
+                    for raw_line in lines:
+                        line = raw_line.strip()
                         if line.startswith("+CMGL:") or line == "OK":
                             if current_sender and current_sms:
-                                self.process_sms(current_sender, current_sms)
+                                self.process_sms(
+                                    decode_ucs2_hex(current_sender),
+                                    decode_ucs2_hex(current_sms.strip()),
+                                )
+                                if current_idx is not None:
+                                    processed_indices.append(current_idx)
                                 current_sms = ""
+                                current_idx = None
                                 if line == "OK":
                                     current_sender = ""
-                                    
+                                    saw_final_ok = True
+
                             if line.startswith("+CMGL:"):
-                                parts = line.split(',')
+                                parts = line.split(",")
+                                idx_match = re.match(r"^\+CMGL:\s*(\d+)", parts[0])
+                                current_idx = int(idx_match.group(1)) if idx_match else None
                                 if len(parts) >= 3:
-                                    current_sender = parts[2].replace('"', '').strip()
+                                    current_sender = parts[2].replace('"', "").strip()
                                 else:
                                     current_sender = ""
+                            elif line == "OK":
+                                saw_final_ok = True
                         elif line and current_sender:
-                            current_sms += line + " "
-                    # reply cut off before the final OK: the message is already marked read, don't drop it
+                            # Decode UCS-2 hex per line so concatenated hex lines or plain lines both work cleanly
+                            current_sms += decode_ucs2_hex(line) + " "
+
+                    # Reply cut off before final OK: message is already marked read on SIM, process it without deleting slot yet
                     if current_sender and current_sms:
-                        self.process_sms(current_sender, current_sms)
-                    if stop_event.wait(3): break
-                    
+                        self.process_sms(
+                            decode_ucs2_hex(current_sender),
+                            decode_ucs2_hex(current_sms.strip()),
+                        )
+
+                    # Prevent SIM 30-50 SMS memory full: delete processed slots once confirmed by modem OK
+                    if saw_final_ok and processed_indices and self.settings.get("delete_sim_sms", True):
+                        for msg_idx in processed_indices:
+                            cmd = f"AT+CMGD={msg_idx}\r".encode("ascii")
+                            ser.write(cmd)
+                            if stop_event.wait(0.15):
+                                break
+                        try:
+                            ser.read_all()
+                        except Exception:
+                            pass
+
+                    if stop_event.wait(poll_sec):
+                        break
+
             except Exception as e:
                 if self.is_running and not stop_event.is_set():
                     logger.error(f"Serial port disconnected/error: {e}", exc_info=True)
                     logger.info(f"Retrying connection in {retry_delay} seconds...")
-                    stop_event.wait(retry_delay)      # interruptible by Stop
-                    retry_delay = min(retry_delay * 2, 60) # Exponential backoff up to 60s
+                    stop_event.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 60)
             finally:
-                if ser is not None:       # (it used to be unbound when the port could not be opened -> NameError, no retry)
-                    try: ser.close()
-                    except Exception: pass
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
         logger.info("Serial listener stopped.")
+
+    def _set_status_badge(self, text, bg, fg):
+        try:
+            self.status_label.config(text=text, bg=bg, fg=fg)
+        except Exception:
+            try:
+                self.status_label.config(text=text, foreground=fg)
+            except Exception:
+                pass
 
     def stop_system_ui(self):
         self.is_running = False
@@ -1154,55 +2833,60 @@ class EWalletsPOSApp:
         srv, self.http_server = self.http_server, None
         if srv is not None:
             threading.Thread(target=srv.shutdown, daemon=True).start()
-        self.status_label.config(text="STOPPING...", foreground="orange")
+        self._set_status_badge("● STOPPING...", THEME["warning_bg"], THEME["warning_fg"])
         self.stop_btn.config(state="disabled")
         logger.info("Stop requested.")
         self._finish_stop()
 
     def _finish_stop(self):
-        # re-enable Start only after the worker has really released the port / COM device
         if self.worker is not None and self.worker.is_alive():
             self.root.after(200, self._finish_stop)
             return
-        self.status_label.config(text="STOPPED", foreground="red")
-        self.start_btn.config(state="normal", text="Start System")
+        self._set_status_badge("● STOPPED", THEME["danger_bg"], THEME["danger_fg"])
+        self.start_btn.config(state="normal", text="▶ Start System (F5)")
         self.stop_btn.config(state="disabled")
         logger.info("System stopped.")
 
     def start_system(self):
-        self.save_settings()
+        if not self.save_settings(silent=True):
+            return
         if self.settings["mode"] == "android":
             try:
-                if not (1 <= int(self.settings["flask_port"]) <= 65535): raise ValueError
+                if not (1 <= int(self.settings["flask_port"]) <= 65535):
+                    raise ValueError
             except ValueError:
                 messagebox.showerror("Error", "Wi-Fi Port must be a number between 1 and 65535.")
                 return
         self.is_running = True
         self.stop_event = threading.Event()
-        self.status_label.config(text=f"RUNNING ({self.settings['mode']})", foreground="green")
+        if self.settings["mode"] == "serial":
+            mode_badge = f"● RUNNING — USB MODEM ({self.settings['com_port']})"
+        else:
+            mode_badge = f"● RUNNING — WI-FI ({detect_lan_ip()}:{self.settings['flask_port']})"
+        self._set_status_badge(mode_badge, THEME["success_bg"], THEME["success_fg"])
         self.start_btn.config(state="disabled", text="Running...")
         self.stop_btn.config(state="normal")
-        
+
         logger.info(f"Starting system in {self.settings['mode']} mode...")
-        
+
         if self.settings["mode"] == "serial":
             self.worker = threading.Thread(target=self.start_serial_listener, args=(self.stop_event,), daemon=True, name="SerialThread")
             self.worker.start()
         elif self.settings["mode"] == "android":
             self.worker = threading.Thread(target=self.start_android_listener, args=(self.stop_event,), daemon=True, name="FlaskThread")
             self.worker.start()
-            messagebox.showinfo("Info", "Android server started. Use Stop button to halt.")
+
 
 def run_selftest():
     """CI smoke test: `POS_App.exe --selftest` proves the packaged exe starts, has its libraries and can
-    build a receipt. Exit code 0 = fine. (The exe has no console, so a failure is written to a file.)"""
+    build a receipt. Exit code 0 = fine."""
     try:
-        tk.Tcl().eval("info patchlevel")                    # Tcl/Tk bundled
+        tk.Tcl().eval("info patchlevel")
         from escpos.printer import Dummy
-        Dummy().text("selftest\n")                          # escpos + its capabilities.json bundled
+        Dummy().text("selftest\n")
         Flask(__name__)
         if os.name == "nt":
-            import plyer.platforms.win.notification        # noqa: F401  (plyer loads it dynamically)
+            import plyer.platforms.win.notification  # noqa: F401
         return 0
     except Exception as e:
         with open("selftest_error.txt", "w", encoding="utf-8") as f:

@@ -1,0 +1,17 @@
+<resources>
+    <color name="pos_bg_app">#F4F6F9</color>
+    <color name="pos_bg_card">#FFFFFF</color>
+    <color name="pos_header">#0F172A</color>
+    <color name="pos_header_sub">#CBD5E1</color>
+    <color name="pos_fg_primary">#111827</color>
+    <color name="pos_fg_secondary">#4B5563</color>
+    <color name="pos_border">#D0D7DE</color>
+    <color name="pos_primary">#1D4ED8</color>
+    <color name="pos_primary_dark">#1E40AF</color>
+    <color name="pos_success_fg">#15803D</color>
+    <color name="pos_success_bg">#DCFCE7</color>
+    <color name="pos_danger_fg">#B91C1C</color>
+    <color name="pos_danger_bg">#FEE2E2</color>
+    <color name="pos_warning_fg">#B45309</color>
+    <color name="pos_warning_bg">#FEF3C7</color>
+</resources>

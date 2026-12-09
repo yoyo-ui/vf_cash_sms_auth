@@ -1,35 +1,44 @@
 @echo off
-title Build Final E-Wallets POS for Windows 7
+title Build E-Wallets Unified POS for Windows 7-11
 echo ==============================================
-echo 1. Fixing Python PATH automatically...
+echo 1. Checking Python PATH...
 echo ==============================================
 set PATH=%PATH%;C:\Users\%USERNAME%\AppData\Local\Programs\Python\Python38;C:\Users\%USERNAME%\AppData\Local\Programs\Python\Python38\Scripts;C:\Program Files\Python38;C:\Program Files\Python38\Scripts;C:\Python38;C:\Python38\Scripts
 
 echo ==============================================
-echo 2. Fixing missing PIP module...
+echo 2. Ensuring pip and pinned requirements...
 echo ==============================================
 python -m ensurepip --upgrade
-python -m pip install --upgrade pip
+python -m pip install --upgrade "pip<25.1"
+python -m pip install -r requirements-dev.txt
 
 echo ==============================================
-echo 3. Installing requirements...
+echo 3. Running unit tests...
 echo ==============================================
-python -m pip install pyinstaller
-python -m pip install pyserial plyer gspread oauth2client flask werkzeug
+python -m pytest -q
+if errorlevel 1 (
+    echo Unit tests FAILED. Aborting build.
+    pause
+    exit /b 1
+)
 
 echo ==============================================
-echo 4. IMPORTANT: Uninstalling faulty escpos and replacing with working branch...
+echo 4. Compiling Application...
 echo ==============================================
-python -m pip uninstall -y python-escpos
-python -m pip install git+https://github.com/python-escpos/python-escpos.git@master
+python -m PyInstaller --onefile --noconsole --name "POS_App_Final" --collect-all escpos --collect-submodules usb --hidden-import plyer.platforms.win.notification pos_app.py
 
 echo ==============================================
-echo 5. Compiling Application (Adding hidden dependencies)...
+echo 5. Running EXE smoke test (--selftest)...
 echo ==============================================
-python -m PyInstaller --onefile --noconsole --name "POS_App_Final" --hidden-import="escpos" --hidden-import="escpos.printer" --collect-all escpos pos_app.py
+dist\POS_App_Final.exe --selftest
+if errorlevel 1 (
+    echo Selftest FAILED! Check selftest_error.txt
+    if exist selftest_error.txt type selftest_error.txt
+    pause
+    exit /b 1
+)
 
 echo ==============================================
-echo DONE!
-echo Check the 'dist' folder for POS_App_Final.exe
+echo DONE! Verified executable: dist\POS_App_Final.exe
 echo ==============================================
 pause

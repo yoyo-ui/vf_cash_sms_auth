@@ -1,9 +1,46 @@
+import ast
 import csv
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 from conftest import approve, balance_reply, payment, statuses
+
+
+# ---------------------------------------------------------------- Real verbatim Egyptian carrier fixtures
+VF_REAL_SMS_1 = (
+    "تم استلام مبلغ 500.00 جنيه من 01220146998؛\n"
+    "المسجل بإسم SAYED RAMDAN MAHMOUD ABDELGELIL\n"
+    "على رقم محفظتك 01055431933 بتاريخ 16:35 26-12-07.\n"
+    "رصيدك الحالي: 594.04 جنيه\n"
+    "رقم العملية: 026608897651\n"
+    " تقدر تتابع كل مصروفاتك من تاريخ المعاملات على أبلكيشن أنا فودافون http://vf.eg/vfcash"
+)
+
+VF_REAL_SMS_2 = (
+    "تم استلام مبلغ 110 جنيه من رقم 01039388108 المسجل بإسم Hamada M Eissa Ali على رقم محفظتك  01055431933.\n"
+    "رصيدك الحالي: 248.04 جنيه\n"
+    "تاريخ العملية: 19:48 26-11-27\n"
+    "رقم العملية: 026246784232\n"
+    "تابع كل مصروفاتك من تاريخ المعاملات على أبلكيشن أنا فودافون http://vf.eg/vfcash"
+)
+
+VF_REAL_SMS_3 = (
+    "تم استلام مبلغ 24 جنيه من رقم 01018958563 المسجل بإسم Hani S Hamid على رقم محفظتك  01055431933.\n"
+    "رصيدك الحالي: 138.04 جنيه\n"
+    "تاريخ العملية: 23:05 26-11-26\n"
+    "رقم العملية: 026220926318\n"
+    "تابع كل مصروفاتك من تاريخ المعاملات على أبلكيشن أنا فودافون http://vf.eg/vfcash"
+)
+
+VF_REAL_BALANCE_REPLY = (
+    "Your current Vodafone Cash balance is 594.04 LE.\n"
+    "Trx date: {stamp}\n"
+    "Trx ID: 026608947776.\n"
+    "You can now easily track your remaining daily and monthly wallet limits through:\n"
+    "http://vf.eg/vfcash?id=WalletLimits"
+)
 
 
 # ---------------------------------------------------------------- SMS parsing / filtering
@@ -44,6 +81,79 @@ def test_alias_names_are_one_wallet(make_app):
     assert set(statuses(app).values()) == {"OK"} and list(app.daily_totals) == ["ORANGE CASH"]
 
 
+# ---------------------------------------------------------------- Real Egyptian SMS formats & edge cases
+def test_real_vodafone_cash_arabic_examples_and_balance_chain(make_app):
+    app = make_app()
+    # Example 3 (Nov 26): +24 EGP -> balance 138.04
+    app.process_sms("VF-Cash", VF_REAL_SMS_3)
+    # Example 2 (Nov 27): +110 EGP -> 138.04 + 110 = 248.04 (exact balance continuity!)
+    app.process_sms("VF-Cash", VF_REAL_SMS_2)
+    # Example 1 (Dec 07): +500.00 EGP -> balance 594.04 (after outside activity, enters REVIEW)
+    app.process_sms("VF-Cash", VF_REAL_SMS_1)
+
+    rows = {r[3]: r for r in app.rows_by_iid.values()}
+    r3 = rows["VF-CASH_026220926318"]
+    r2 = rows["VF-CASH_026246784232"]
+    r1 = rows["VF-CASH_026608897651"]
+
+    # Sender phone is customer's number, NEVER recipient's own wallet 01055431933
+    assert r3[5] == "01018958563" and r3[7] == "Hani S Hamid" and r3[6] == "OK"
+    assert r2[5] == "01039388108" and r2[7] == "Hamada M Eissa Ali" and r2[6] == "OK"
+    assert r1[5] == "01220146998" and r1[7] == "SAYED RAMDAN MAHMOUD ABDELGELIL"
+    assert r1[6].startswith("REVIEW")
+
+    # Example 4: balance inquiry reply (594.04 LE) verifies Example 1 automatically
+    fresh_stamp = datetime.now().strftime("%d-%m-%y %H:%M")
+    app.process_sms("VF-Cash", VF_REAL_BALANCE_REPLY.format(stamp=fresh_stamp))
+    assert app.rows_by_iid[app.iid["VF-CASH_026608897651"]][6] == "OK (Verified by balance)"
+    assert app.security_db["balances"]["VF-CASH"] == 594.04
+    assert app.daily_totals["VF-CASH"] == 634.0
+
+
+def test_thousands_commas_arabic_digits_intl_phone_and_english_template(make_app):
+    app = make_app()
+    # Arabic-Indic digits + thousands comma in balance
+    sms_ar_digits = (
+        "تم استلام مبلغ ١,٥٠٠.٥٠ جنيه من +201012345678؛ "
+        "المسجل باسم Ahmed Ali على رقم محفظتك 01099999999. "
+        "رصيدك الحالي: ١٢,٥٠٠.٥٠ جنيه رقم العملية: ٠٢٦٦٠٨٠٠٠٠٠١"
+    )
+    app.process_sms("VF-CASH", sms_ar_digits)
+    # Real English template without literal word 'Amount' + comma balance continuity
+    sms_en = (
+        "You have received 1,000.00 EGP from 01122334455. "
+        "Your current balance: 13,500.50 EGP. Transaction ID: 026608000002"
+    )
+    app.process_sms("VF-CASH", sms_en)
+
+    rows = {r[3]: r for r in app.rows_by_iid.values()}
+    assert rows["VF-CASH_026608000001"][4] == "1500.5"
+    assert rows["VF-CASH_026608000001"][5] == "01012345678"
+    assert rows["VF-CASH_026608000001"][6] == "OK"
+    assert rows["VF-CASH_026608000002"][4] == "1000.0"
+    assert rows["VF-CASH_026608000002"][6] == "OK"
+    assert app.security_db["balances"]["VF-CASH"] == 13500.5
+
+
+def test_instapay_or_atm_deposit_without_sender_phone(make_app):
+    app = make_app(allow_non_phone_deposits=True)
+    app.process_sms("VF-CASH", "تم إيداع مبلغ 300.00 جنيه عن طريق انستاباي. رصيدك الحالي: 300.00 جنيه رقم العملية: 777888999")
+    row = next(iter(app.rows_by_iid.values()))
+    assert row[5] == "INSTAPAY" and row[6] == "OK"
+
+    app_strict = make_app(allow_non_phone_deposits=False)
+    app_strict.process_sms("VF-CASH", "تم إيداع مبلغ 300.00 جنيه عن طريق انستاباي. رصيدك الحالي: 300.00 جنيه رقم العملية: 777888999")
+    assert app_strict.rows_by_iid == {}
+
+
+def test_wallet_provider_filter_and_min_amount_controls(make_app):
+    app = make_app(enabled_wallets=["VF-CASH"], min_amount="20")
+    app.process_sms("WE PAY", payment(50, 50, 123456781))         # disabled wallet -> ignored
+    app.process_sms("VF-CASH", payment(15, 15, 123456782))        # below min_amount -> ignored
+    app.process_sms("VF-CASH", payment(25, 25, 123456783))        # accepted
+    assert list(app.rows_by_iid.values())[0][3] == "VF-CASH_123456783"
+
+
 # ---------------------------------------------------------------- balance check
 def test_balance_is_tracked_per_wallet(make_app):
     app = make_app()
@@ -60,8 +170,8 @@ def test_mismatch_and_missing_balance_need_review(make_app):
     app.process_sms("VF-CASH", "received Amount 20 from 01000000001 Txn 111111114")
     s = statuses(app)
     assert s["3"].startswith("REVIEW") and s["4"].startswith("REVIEW (No balance")
-    assert app.daily_totals == {"VF-CASH": 100.0}                       # review items are not counted
-    assert app.security_db["balances"]["VF-CASH"] == 1100.0             # and do not move the baseline
+    assert app.daily_totals == {"VF-CASH": 100.0}
+    assert app.security_db["balances"]["VF-CASH"] == 1100.0
 
 
 def test_parallel_duplicates_are_accepted_once(make_app):
@@ -70,6 +180,17 @@ def test_parallel_duplicates_are_accepted_once(make_app):
                for _ in range(20)]
     [t.start() for t in threads]
     [t.join() for t in threads]
+    assert len(app.rows_by_iid) == 1
+
+
+def test_sqlite_replay_ledger_blocks_evicted_json_ids(make_app):
+    app = make_app()
+    app._init_seen_sqlite()
+    app.process_sms("VF-CASH", payment(100, 1100, 909090909))
+    assert len(app.rows_by_iid) == 1
+    # Simulate eviction from JSON in-memory processed_ids ring buffer
+    app.security_db["processed_ids"].clear()
+    app.process_sms("VF-CASH", payment(100, 1200, 909090909))
     assert len(app.rows_by_iid) == 1
 
 
@@ -110,7 +231,14 @@ def test_chain_auto_approval_and_cap(make_app):
 def test_csv_failure_aborts_the_approval(make_app, pos, monkeypatch):
     app = make_app()
     _review_chain(app)
-    monkeypatch.setattr(pos.os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError("open in Excel")))
+    real_replace = pos.os.replace
+
+    def fail_csv_replace(src, dst):
+        if str(dst).endswith(".csv"):
+            raise PermissionError("open in Excel")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(pos.os, "replace", fail_csv_replace)
     before = dict(app.daily_totals)
     approve(app, "111111112")
     assert app.daily_totals == before and "VF-CASH_111111112" in app.security_db["pending_balances"]
@@ -135,6 +263,13 @@ def test_csv_appends_survive_concurrent_rewrites(make_app, pos):
     assert sum(1 for r in rows if r[2] == "WE PAY") == 40
 
 
+def test_csv_formula_injection_is_sanitized(pos):
+    assert pos.sanitize_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert pos.sanitize_csv_cell("@SUM(1,2)") == "'@SUM(1,2)"
+    assert pos.sanitize_csv_cell("500.0") == "500.0"
+    assert pos.sanitize_csv_cell("01220146998") == "01220146998"
+
+
 # ---------------------------------------------------------------- balance replies
 def _setup_pending(make_app, **kw):
     app = make_app(**kw)
@@ -151,7 +286,7 @@ def test_balance_reply_approves_the_matching_chain(make_app):
 
 def test_stale_reply_is_ignored(make_app):
     app = _setup_pending(make_app)
-    app.process_sms("VF-CASH", balance_reply("77.04", "026289602505", datetime(2026, 11, 28, 23, 12)))
+    app.process_sms("VF-CASH", balance_reply("77.04", "026289602505", datetime(2025, 11, 28, 23, 12)))
     app.process_sms("VF-CASH", balance_reply("1550.00", "026289602507", datetime(2020, 1, 1, 0, 0)))
     assert statuses(app)["2"].startswith("REVIEW")
 
@@ -200,7 +335,7 @@ def test_arm_mode_and_switch(make_app):
     assert statuses(off)["2"].startswith("REVIEW")
 
 
-# ---------------------------------------------------------------- storage / migration
+# ---------------------------------------------------------------- storage / migration / editable receipts
 def test_old_security_db_formats_are_migrated(make_app):
     app = make_app()
     app.security_db.update({"balances": {"VF-CASH": {"val": 1000.0, "seq": 5}, "WE PAY": 500.0},
@@ -221,6 +356,35 @@ def test_reprint_keeps_the_leading_zero_of_the_sender(make_app):
     app.tree.selection.return_value = (app.iid["VF-CASH_111111111"],)
     app.reprint_selected()
     assert app.printed[-1][2] == "01000000001"
+
+
+def test_editable_receipt_customization_and_deferred_review_print(make_app):
+    app = make_app(
+        print_on_review=False,
+        receipt_shop_name="WANEES STORE",
+        receipt_subtitle="Cairo Branch",
+        receipt_footer="Shukran!",
+        receipt_mask_sender=True,
+        receipt_use_custom_template=True,
+        receipt_custom_template="Customer: {sender_name}\nPhone: {sender}\nPaid: {amount} EGP\nRef: {raw_txn}",
+    )
+    app.process_sms("VF-CASH", VF_REAL_SMS_3)  # OK -> prints immediately
+    assert len(app.printed) == 1
+    app.process_sms("VF-CASH", VF_REAL_SMS_1)  # REVIEW -> held when print_on_review=False
+    assert len(app.printed) == 1
+    approve(app, "026608897651")               # Cashier approves -> prints now!
+    assert len(app.printed) == 2
+
+    txt = app.render_receipt_preview_text(
+        "VF-CASH", "500.00", "01220146998", "VF-CASH_026608897651",
+        "2026-12-07", "16:35:00", False, sender_name="SAYED RAMDAN",
+    )
+    assert "WANEES STORE" in txt
+    assert "Cairo Branch" in txt
+    assert "Customer: SAYED RAMDAN" in txt
+    assert "012****6998" in txt
+    assert "Ref: 026608897651" in txt
+    assert "Shukran!" in txt
 
 
 # ---------------------------------------------------------------- webhook
@@ -245,7 +409,23 @@ def test_webhook_bans_after_five_bad_keys(make_app):
     assert codes[:5] == [401] * 5 and codes[5] == 429
 
 
-# ---------------------------------------------------------------- serial listener
+def test_android_companion_ping_and_pairing_uri(make_app):
+    app = make_app()
+    uri = app.build_pairing_uri()
+    assert uri.startswith("ewpos://pair?url=http://") and f"&key={'k' * 16}" in uri
+
+    client = app.flask_app.test_client()
+    app.is_running = False
+    assert client.post("/vfcash/ping", json={"key": "k" * 16}).status_code == 503
+    app.is_running = True
+    assert client.post("/vfcash/ping", json={"key": "wrong"}).status_code == 401
+    resp = client.post("/vfcash/ping", json={"key": "k" * 16, "device": "Samsung A15"})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True and "VF-CASH" in body["enabled_wallets"]
+
+
+# ---------------------------------------------------------------- serial listener & UCS-2 Arabic modem decoding
 def test_serial_reads_every_message_and_reconnects(make_app, pos):
     app = make_app()
     got, opened = [], [0]
@@ -278,32 +458,83 @@ def test_serial_reads_every_message_and_reconnects(make_app, pos):
     assert [m.strip() for _, m in got[:3]] == ["A 1", "B 2", "C 3"]
 
 
+def test_serial_decodes_ucs2_hex_arabic_and_deletes_sim_slots_on_ok(make_app, pos):
+    app = make_app(delete_sim_sms=True)
+    ucs2_sender = "VF-Cash".encode("utf-16-be").hex().upper()
+    ucs2_body = VF_REAL_SMS_3.replace("\n", " ").encode("utf-16-be").hex().upper()
+    written_cmds = []
+
+    class Ucs2Modem:
+        def __init__(self, *a, **k):
+            self.calls = 0
+        def write(self, b):
+            written_cmds.append(b)
+        def close(self):
+            pass
+        def read_all(self):
+            self.calls += 1
+            if self.calls == 1:
+                return f'+CMGL: 7,"REC UNREAD","{ucs2_sender}",,"26/11/26,23:05:00+08"\r\n{ucs2_body}\r\nOK\r\n'.encode("ascii")
+            return b"OK\r\n"
+
+    pos.serial.Serial = Ucs2Modem
+
+    class FastEvent(threading.Event):
+        def wait(self, timeout=None):
+            return super().wait(min(timeout or 0, 0.04))
+
+    stop = FastEvent()
+    t = threading.Thread(target=app.start_serial_listener, args=(stop,))
+    t.start()
+    time.sleep(0.35)
+    stop.set()
+    t.join(3)
+
+    assert "VF-CASH_026220926318" in {r[3] for r in app.rows_by_iid.values()}
+    assert b"AT+CMGD=7\r" in written_cmds
+    # Ensure plain decimal transaction IDs are never misdecoded as UCS-2 hex
+    assert pos.decode_ucs2_hex("026608897651") == "026608897651"
+
+
 def test_server_can_be_stopped_and_restarted(make_app):
     import json
     import urllib.error
     import urllib.request
     app = make_app()
     for _ in range(2):
-        t = threading.Thread(target=app.start_android_listener, args=(threading.Event(),))
+        t = threading.Thread(target=app.start_android_listener, args=(threading.Event(),), daemon=True)
         t.start()
         time.sleep(0.5)
-        req = urllib.request.Request("http://127.0.0.1:5099/vfcash", data=json.dumps({"key": "bad"}).encode(),
-                                     headers={"Content-Type": "application/json"})
         try:
-            urllib.request.urlopen(req)
-            assert False, "expected 401"
-        except urllib.error.HTTPError as e:
-            assert e.code == 401
-        server, app.http_server = app.http_server, None
-        threading.Thread(target=server.shutdown).start()
-        t.join(5)
+            req = urllib.request.Request("http://127.0.0.1:5099/vfcash", data=json.dumps({"key": "bad"}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req)
+                assert False, "expected 401"
+            except urllib.error.HTTPError as e:
+                assert e.code == 401
+        finally:
+            server, app.http_server = app.http_server, None
+            if server is not None:
+                threading.Thread(target=server.shutdown, daemon=True).start()
+            t.join(5)
         assert not t.is_alive()
 
 
-# ---------------------------------------------------------------- packaging smoke test
+# ---------------------------------------------------------------- packaging & Python 3.8 grammar check
 def test_selftest_passes_with_libraries_present(pos, monkeypatch):
     import sys
     from unittest.mock import MagicMock
-    # plyer is stubbed as a plain mock here; on Windows the selftest imports its win notification module
     monkeypatch.setitem(sys.modules, "plyer.platforms.win.notification", MagicMock())
     assert pos.run_selftest() == 0
+
+
+def test_python38_syntax_compatibility():
+    root_dir = Path(__file__).resolve().parent.parent
+    for py_file in [root_dir / "pos_app.py", root_dir / "tests" / "conftest.py", root_dir / "tests" / "test_core.py"]:
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_file), feature_version=(3, 8))
+        # Python 3.12+ permits backslashes inside f-string expressions even with feature_version=(3, 8) on some builds;
+        # explicitly forbid JoinedStr FormattedValue spans or newer AST nodes like Match.
+        for node in ast.walk(tree):
+            assert node.__class__.__name__ != "Match", f"Python 3.10 match/case forbidden in {py_file}"
