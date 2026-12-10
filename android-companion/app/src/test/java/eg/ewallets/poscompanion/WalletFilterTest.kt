@@ -43,11 +43,20 @@ class WalletFilterTest {
             Trx ID: 026608947776.
         """.trimIndent()
 
+        val realBalanceReplyAr = """
+            رصيد حسابك في فودافون كاش الحالي 38.04 جنيه.
+            تاريخ العملية: 18:20 26-12-10
+            رقم العملية: 026721403786.
+            دلوقتي تقدر تتابع المتبقي من الحد اليومي والشهري لمحفظتك بسهولة من خلال:
+            http://vf.eg/vfcash?id=WalletLimits
+        """.trimIndent()
+
         val otpSmsAr = "كود التحقق الخاص بمحفظتك هو 849201 متشاركش الكود مع حد"
         val otpSmsEn = "Your Vodafone Cash OTP verification code is 551122. Valid for 5 minutes."
 
         assertTrue(WalletFilter.isSafeWalletBody(realPaymentAr))
         assertTrue(WalletFilter.isSafeWalletBody(realBalanceReply))
+        assertTrue(WalletFilter.isSafeWalletBody(realBalanceReplyAr))
         assertFalse(WalletFilter.isSafeWalletBody(otpSmsAr))
         assertFalse(WalletFilter.isSafeWalletBody(otpSmsEn))
     }

@@ -41,7 +41,7 @@ object WalletFilter {
     // Only forward incoming wallet payment notifications or official balance-inquiry replies
     private val WALLET_CONTENT_REGEX = Regex(
         "(?:استلام|استلمت|إيداع|ايداع|received|added|deposited|" +
-            "رصيدك|رصيد\\s*محفظتك|balance\\s+is)",
+            "رصيدك|رصيد\\s*محفظتك|رصيد\\s*حسابك|balance\\s+is)",
         setOf(RegexOption.IGNORE_CASE)
     )
 

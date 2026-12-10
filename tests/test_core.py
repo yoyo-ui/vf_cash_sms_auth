@@ -679,11 +679,198 @@ def test_local_real_sms_corpus_if_present(pos):
         for sms in tree.getroot().iter("sms"):
             body = sms.get("body", "")
             norm_b = pos.normalize_sms_text(body).strip()
+            kind = pos.classify_wallet_sms(body)
             parsed = pos.parse_payment_sms(body)
             if outgoing_head.search(norm_b[:90]):
                 assert parsed is None, f"Outgoing SMS falsely accepted: {norm_b[:80]}"
             if incoming_head.search(norm_b) and pos._TXN_ID_RE.search(norm_b):
                 assert parsed is not None, f"Incoming P2P SMS rejected: {norm_b[:80]}"
+            if kind == "balance":
+                matched_bal = None
+                for rx in pos.BALANCE_RES:
+                    m = rx.search(norm_b)
+                    if m:
+                        matched_bal = float(m.group(1).replace(",", ""))
+                        break
+                assert matched_bal is not None, f"Balance SMS failed BALANCE_RES: {norm_b[:100]}"
+
+
+# ---------------------------------------------------------------- Arabic balance-inquiry SMS & Windows printer auto-detection
+def test_arabic_balance_check_sms_verifies_review_and_refreshes_baseline(make_app, pos):
+    verbatim = (
+        "رصيد حسابك في فودافون كاش الحالي 38.04 جنيه.\n"
+        "تاريخ العملية: 18:20 26-12-10\n"
+        "رقم العملية: 026721403786.\n"
+        "دلوقتي تقدر تتابع المتبقي من الحد اليومي والشهري لمحفظتك بسهولة من خلال:\n"
+        "http://vf.eg/vfcash?id=WalletLimits"
+    )
+    assert pos.classify_wallet_sms(verbatim) == "balance"
+    assert pos.parse_payment_sms(verbatim) is None
+
+    raw_ts, dt_obj = pos.parse_balance_sms_timestamp(pos.normalize_sms_text(verbatim))
+    assert raw_ts == "18:20 26-12-10"
+    assert dt_obj == datetime(2026, 12, 10, 18, 20)
+
+    raw_en, dt_en = pos.parse_balance_sms_timestamp("Your current Vodafone Cash balance is 594.04 LE. Trx date: 07-12-26 16:36")
+    assert raw_en == "07-12-26 16:36"
+    assert dt_en == datetime(2026, 12, 7, 16, 36)
+
+    # End-to-end: pending REVIEW transaction with post-payment balance 38.04 gets auto-verified by fresh Arabic balance SMS
+    app = make_app()
+    app.security_db["seq"] = 1
+    app.security_db["balances"]["VF-CASH"] = 100.0
+    app.security_db["balance_seq"]["VF-CASH"] = 1
+    sale_review = (
+        "تم استلام مبلغ 10.00 جنيه من رقم 01000000001 المسجل بإسم Test Customer "
+        "على رقم محفظتك 01000000099. رصيدك الحالي: 38.04 جنيه رقم العملية: 026721400001"
+    )
+    app.process_sms("VF-CASH", sale_review)
+    assert statuses(app)["1"].startswith("REVIEW")
+
+    # Stale Arabic balance SMS must be ignored
+    stale_ar = (
+        "رصيد حسابك في فودافون كاش الحالي 38.04 جنيه.\n"
+        "تاريخ العملية: 18:20 20-01-01\n"
+        "رقم العملية: 026721403785."
+    )
+    app.process_sms("VF-CASH", stale_ar)
+    assert statuses(app)["1"].startswith("REVIEW")
+
+    # Fresh Arabic balance SMS confirms the pending REVIEW sale and records durable replay key
+    fresh_stamp = datetime.now().strftime("%H:%M %y-%m-%d")
+    fresh_ar = (
+        "رصيد حسابك في فودافون كاش الحالي 38.04 جنيه.\n"
+        f"تاريخ العملية: {fresh_stamp}\n"
+        "رقم العملية: 026721403786.\n"
+        "دلوقتي تقدر تتابع المتبقي من الحد اليومي والشهري لمحفظتك بسهولة من خلال:\n"
+        "http://vf.eg/vfcash?id=WalletLimits"
+    )
+    app.process_sms("VF-CASH", fresh_ar)
+    assert statuses(app)["1"] == "OK (Verified by balance)"
+    assert app.security_db["balances"]["VF-CASH"] == 38.04
+    assert app._has_seen_txn_durable("BAL_VF-CASH_026721403786")
+
+    # Baseline refresh when no pending REVIEW exists (after conflict window expires, using فى spelling without space)
+    app.recent_balance_msgs.clear()
+    refresh_ar = (
+        "رصيد حسابك فى فودافون كاش الحالي120.50 جنيه؛ "
+        f"تاريخ العملية {fresh_stamp} رقم العملية  .026721403799"
+    )
+    app.process_sms("VF-CASH", refresh_ar)
+    assert app.security_db["balances"]["VF-CASH"] == 120.50
+    assert app._has_seen_txn_durable("BAL_VF-CASH_026721403799")
+
+
+def test_choose_best_printer_priority_and_excludes_virtual_and_offline(pos):
+    virtual_only = [
+        {"name": "Microsoft Print to PDF", "port": "PORTPROMPT:", "is_default": True, "is_offline": False, "is_virtual": True, "is_thermal": False, "is_connected": False},
+        {"name": "HP LaserJet M101-M106", "port": "USB001", "is_default": False, "is_offline": True, "is_virtual": False, "is_thermal": False, "is_connected": False},
+    ]
+    assert pos.choose_best_printer(virtual_only, []) is None
+
+    # Falls back to plugged-in raw USB POS device when no Windows spooler printer is connected
+    usb_devs = [{"vid": "04b8", "pid": "0202", "name": "Epson TM-T20", "service": "winusb"}]
+    usb_pick = pos.choose_best_printer(virtual_only, usb_devs, fallback_vid="04b8", fallback_pid="0202", usb_backend_available=True)
+    assert usb_pick is not None and usb_pick["backend"] == "usb" and usb_pick["vid"] == "04b8"
+
+    # Connected thermal Windows printer beats connected generic default office printer
+    mixed = virtual_only + [
+        {"name": "HP LaserJet Office", "port": "USB001", "is_default": True, "is_offline": False, "is_virtual": False, "is_thermal": False, "is_connected": True},
+        {"name": "XP-80C POS Receipt", "port": "USB002", "is_default": False, "is_offline": False, "is_virtual": False, "is_thermal": True, "is_connected": True},
+    ]
+    best = pos.choose_best_printer(mixed, usb_devs)
+    assert best["backend"] == "windows" and best["printer_name"] == "XP-80C POS Receipt"
+
+    # Without thermal printer, picks connected default physical printer
+    office_only = [p for p in mixed if not p["is_thermal"]]
+    best_office = pos.choose_best_printer(office_only, [])
+    assert best_office["backend"] == "windows" and best_office["printer_name"] == "HP LaserJet Office"
+
+
+def test_build_escpos_raw_bytes_includes_arabic_reprint_and_cut(pos):
+    parts = {
+        "shop_name": "MY SHOP",
+        "divider": "--------------------------------",
+        "subtitle": "Cairo",
+        "body_text": "Amount: 500.00 EGP\nName: سيد رمضان",
+        "status_banner": "--- PAID ---",
+        "footer": "Thank you",
+    }
+    raw_cut = pos.build_escpos_raw_bytes(parts, copies=1, is_reprint=True, do_cut=True)
+    assert raw_cut.startswith(b"\x1b@")
+    assert b"MY SHOP" in raw_cut
+    assert b"*** REPRINT ***" in raw_cut
+    assert b"\x1dV\x42\x00" in raw_cut
+
+    raw_no_cut = pos.build_escpos_raw_bytes(parts, copies=2, is_reprint=False, do_cut=False)
+    assert raw_no_cut.count(b"MY SHOP") == 2
+    assert b"\x1dV\x42\x00" not in raw_no_cut
+
+
+def test_print_receipt_auto_windows_raw_and_usb_routing(make_app, pos, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pos, "print_windows_gdi", lambda name, parts, **kw: calls.append(("gdi", name, kw.get("width_cols"))))
+    monkeypatch.setattr(pos, "print_windows_raw", lambda name, raw, **kw: calls.append(("raw", name, len(raw))))
+    monkeypatch.setattr(
+        pos,
+        "scan_live_pnp_printers",
+        lambda: ({"xp-80c"}, []),
+    )
+    monkeypatch.setattr(
+        pos,
+        "detect_windows_printers",
+        lambda pnp=None: [
+            {"name": "XP-80C", "port": "USB002", "is_default": False, "is_offline": False, "is_virtual": False, "is_thermal": True, "is_connected": True}
+        ],
+    )
+
+    app = make_app(printer_mode="auto", printer_win_datatype="gdi", receipt_width="42")
+    real_print = pos.EWalletsPOSApp.print_receipt.__get__(app, pos.EWalletsPOSApp)
+    real_print("VF-CASH", 100.0, "01000000001", "VF-CASH_111111111", "2026-12-10", "18:00:00", False)
+    assert calls[-1] == ("gdi", "XP-80C", 42)
+
+    # Explicit Windows printer in RAW ESC/POS mode
+    app.settings["printer_mode"] = "windows"
+    app.settings["printer_name"] = "POS-58"
+    app.settings["printer_win_datatype"] = "raw"
+    real_print("VF-CASH", 100.0, "01000000001", "VF-CASH_111111112", "2026-12-10", "18:01:00", False)
+    assert calls[-1][0] == "raw" and calls[-1][1] == "POS-58" and calls[-1][2] > 20
+
+    # Direct USB mode routes to escpos Usb(vid, pid)
+    usb_calls = []
+    class FakeUsb:
+        def __init__(self, vid, pid): usb_calls.append((hex(vid), hex(pid)))
+        def set(self, **kw): pass
+        def text(self, s): pass
+        def cut(self): pass
+        def close(self): pass
+    monkeypatch.setattr(pos, "Usb", FakeUsb)
+    app.settings["printer_mode"] = "usb"
+    app.settings["printer_vid"] = "04b8"
+    app.settings["printer_pid"] = "0202"
+    real_print("VF-CASH", 100.0, "01000000001", "VF-CASH_111111113", "2026-12-10", "18:02:00", False)
+    assert usb_calls == [("0x4b8", "0x202")]
+
+    # Auto mode with no connected physical printers warns cleanly without raising
+    monkeypatch.setattr(pos, "scan_live_pnp_printers", lambda: (set(), []))
+    monkeypatch.setattr(pos, "detect_windows_printers", lambda pnp=None: [])
+    app.settings["printer_mode"] = "auto"
+    pos.messagebox.showwarning.reset_mock()
+    real_print("VF-CASH", 100.0, "01000000001", "VF-CASH_111111114", "2026-12-10", "18:03:00", False)
+    assert pos.messagebox.showwarning.called
+
+
+def test_detect_windows_printers_live_on_windows(pos):
+    import os
+    if os.name != "nt":
+        pytest.skip("Windows-only live winspool/setupapi smoke test")
+    printers = pos.detect_windows_printers()
+    assert isinstance(printers, list)
+    for p in printers:
+        assert {"name", "port", "is_default", "is_offline", "is_virtual", "is_thermal", "is_connected"} <= set(p.keys())
+        if "print to pdf" in p["name"].lower():
+            assert p["is_virtual"] is True
+            assert p["is_connected"] is False
 
 
 # ---------------------------------------------------------------- packaging & Python 3.8 grammar check

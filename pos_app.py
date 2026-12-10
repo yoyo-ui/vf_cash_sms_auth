@@ -110,14 +110,53 @@ _DIGIT_TRANSLATION = str.maketrans({
     "\u200e": "", "\u200f": "", "\u061c": "", "\ufeff": "",
 })
 
-# Balance-inquiry replies ("Your current Vodafone Cash balance is 77.04 LE ...")
+# Balance-inquiry replies ("Your current Vodafone Cash balance is 77.04 LE ...", "رصيد حسابك في فودافون كاش الحالي 38.04 جنيه.")
 BALANCE_RES = [
-    re.compile(r"balance\s+is\s*:?\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
-    re.compile(r"(?:رصيدك|رصيد\s*محفظتك)(?:\s*الحالي)?[^\d]{0,40}([\d,]+(?:\.\d+)?)"),
+    re.compile(r"balance\s+is\s*:?\s*(?:EGP|LE|L\.E\.?)?\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(
+        r"(?:رصيدك|رصيد\s*محفظتك|رصيد\s*حسابك(?:\s*ف[ىي]\s*فودافون\s*كاش)?)(?:\s*الحالي)?[^\d\r\n]{0,25}([\d,]+(?:\.\d+)?)",
+        re.IGNORECASE,
+    ),
 ]
 VERIFY_SETTLE_MS = 10000      # wait this long after a balance reply before acting (a conflicting reply can still arrive)
 VERIFY_WINDOW_SEC = 180       # two different balances inside this window = conflict, nothing is approved
 VERIFY_MAX_AGE_SEC = 600      # ignore a balance reply whose own timestamp is older than this
+
+
+def parse_balance_sms_timestamp(norm_text):
+    """Parses timestamps from both English and Arabic Vodafone Cash balance-inquiry replies.
+    Supports time-first ('تاريخ العملية: 18:20 26-12-10' -> %H:%M %y-%m-%d) and
+    date-first ('Trx date: 07-12-26 16:36' / 'Transaction date: 15-06-25 17:24' -> %d-%m-%y %H:%M).
+    Returns (matched_str, datetime) or (None, None)."""
+    m_time_first = re.search(
+        r"(?:تاريخ\s*العملية|Trx\s*date|Transaction\s*date)\s*[:=]?\s*(\d{1,2}:\d{2}\s+\d{2,4}-\d{1,2}-\d{1,2})",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if m_time_first:
+        raw = re.sub(r"\s+", " ", m_time_first.group(1)).strip()
+        for fmt in ("%H:%M %y-%m-%d", "%H:%M %Y-%m-%d", "%H:%M %d-%m-%y", "%H:%M %d-%m-%Y"):
+            try:
+                return raw, datetime.strptime(raw, fmt)
+            except ValueError:
+                pass
+        return raw, None
+
+    m_date_first = re.search(
+        r"(?:Trx\s*date|Transaction\s*date|تاريخ\s*العملية)\s*[:=]?\s*(\d{1,2}-\d{1,2}-\d{2,4}\s+\d{1,2}:\d{2})",
+        norm_text,
+        re.IGNORECASE,
+    )
+    if m_date_first:
+        raw = re.sub(r"\s+", " ", m_date_first.group(1)).strip()
+        for fmt in ("%d-%m-%y %H:%M", "%d-%m-%Y %H:%M", "%Y-%m-%d %H:%M", "%y-%m-%d %H:%M"):
+            try:
+                return raw, datetime.strptime(raw, fmt)
+            except ValueError:
+                pass
+        return raw, None
+
+    return None, None
 
 
 def normalize_sms_text(text):
@@ -533,6 +572,583 @@ def detect_lan_ip():
     return ip
 
 
+# ==========================================
+# 2B. Windows Connected Printer Auto-Detection & Native Printing
+# ==========================================
+KNOWN_POS_USB_VIDS = {
+    "04b8": "Epson",
+    "0416": "Winbond/Xprinter",
+    "1fc9": "NXP/Xprinter",
+    "0483": "STM/Xprinter",
+    "0fe6": "Rongta/Kontron",
+    "1504": "Bixolon",
+    "0519": "Star Micronics",
+    "0525": "Sewoo/PLX",
+    "20d1": "HPRT",
+    "1d90": "Citizen",
+    "6868": "Zjiang",
+    "0471": "POS Thermal",
+}
+
+_THERMAL_PRINTER_RE = re.compile(
+    r"(?:pos|thermal|receipt|\b58\b|\b80\b|58mm|80mm|epson|tm-|xprinter|xp-|rongta|rp-|rp58|rp80|"
+    r"bixolon|srp-|star|tsp|hprt|gprinter|gp-|citizen|sewoo|zjiang|zj-)",
+    re.IGNORECASE,
+)
+
+_VIRTUAL_PRINTER_RE = re.compile(
+    r"(?:microsoft\s+print\s+to\s+pdf|xps\s+document\s+writer|onenote|\bfax\b|rustdesk|"
+    r"send\s+to|adobe\s+pdf|foxit|cutepdf|pdfcreator)",
+    re.IGNORECASE,
+)
+
+_VIRTUAL_PORT_PREFIXES = ("PORTPROMPT:", "FILE:", "NUL:", "SHRFAX:", "XPSPORT:")
+_USB_VID_PID_RE = re.compile(r"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})")
+
+
+def scan_live_pnp_printers():
+    """Returns (present_queue_names_lower_set, usb_devices_list) from Windows Plug-and-Play (setupapi.dll).
+    Only currently connected/powered-on devices are returned (DIGCF_PRESENT). Safe on 32-bit & 64-bit Windows."""
+    if os.name != "nt":
+        return set(), []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        setupapi = ctypes.WinDLL("setupapi.dll", use_last_error=True)
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+        class SP_DEVINFO_DATA(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("ClassGuid", GUID),
+                ("DevInst", wintypes.DWORD),
+                ("Reserved", ULONG_PTR),
+            ]
+
+        DIGCF_PRESENT = 0x00000002
+        DIGCF_ALLCLASSES = 0x00000004
+        SPDRP_DEVICEDESC = 0x00000000
+        SPDRP_HARDWAREID = 0x00000001
+        SPDRP_SERVICE = 0x00000004
+        SPDRP_CLASS = 0x00000007
+        SPDRP_FRIENDLYNAME = 0x0000000C
+
+        setupapi.SetupDiGetClassDevsW.argtypes = [
+            ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD,
+        ]
+        setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+        setupapi.SetupDiEnumDeviceInfo.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(SP_DEVINFO_DATA),
+        ]
+        setupapi.SetupDiEnumDeviceInfo.restype = wintypes.BOOL
+        setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(SP_DEVINFO_DATA), wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPBYTE, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        setupapi.SetupDiGetDeviceRegistryPropertyW.restype = wintypes.BOOL
+        setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+
+        def _get_prop(h_info, dev_info, prop):
+            buf = (ctypes.c_wchar * 512)()
+            req = wintypes.DWORD(0)
+            reg_type = wintypes.DWORD(0)
+            ok = setupapi.SetupDiGetDeviceRegistryPropertyW(
+                h_info, ctypes.byref(dev_info), prop, ctypes.byref(reg_type),
+                ctypes.cast(buf, wintypes.LPBYTE), ctypes.sizeof(buf), ctypes.byref(req),
+            )
+            if not ok or req.value < 2:
+                return ""
+            raw = ctypes.wstring_at(buf, req.value // 2)
+            return " | ".join([part for part in raw.split("\x00") if part])
+
+        present_queues = set()
+        usb_by_id = {}
+
+        h_devs = setupapi.SetupDiGetClassDevsW(None, None, None, DIGCF_PRESENT | DIGCF_ALLCLASSES)
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not h_devs or h_devs == invalid_handle:
+            return set(), []
+
+        try:
+            idx = 0
+            dev = SP_DEVINFO_DATA()
+            dev.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
+            while setupapi.SetupDiEnumDeviceInfo(h_devs, idx, ctypes.byref(dev)):
+                idx += 1
+                cls_name = _get_prop(h_devs, dev, SPDRP_CLASS).strip().lower()
+                svc_name = _get_prop(h_devs, dev, SPDRP_SERVICE).strip().lower()
+                hwid = _get_prop(h_devs, dev, SPDRP_HARDWAREID)
+
+                if cls_name == "printqueue":
+                    q_name = (_get_prop(h_devs, dev, SPDRP_FRIENDLYNAME) or _get_prop(h_devs, dev, SPDRP_DEVICEDESC)).strip()
+                    if q_name:
+                        present_queues.add(q_name.lower())
+                    continue
+
+                m = _USB_VID_PID_RE.search(hwid)
+                if not m:
+                    continue
+                vid = m.group(1).lower()
+                pid = m.group(2).lower()
+                is_printer_usb = (
+                    svc_name in ("usbprint", "winusb", "libusb0", "libusbk")
+                    or cls_name == "printer"
+                    or vid in KNOWN_POS_USB_VIDS
+                )
+                if not is_printer_usb:
+                    continue
+
+                friendly = (_get_prop(h_devs, dev, SPDRP_FRIENDLYNAME) or _get_prop(h_devs, dev, SPDRP_DEVICEDESC)).strip()
+                if not friendly:
+                    vendor = KNOWN_POS_USB_VIDS.get(vid, "USB Printer")
+                    friendly = f"{vendor} ({vid}:{pid})"
+                key = (vid, pid)
+                existing = usb_by_id.get(key)
+                if existing is None or (existing.get("service") not in ("usbprint", "winusb", "libusb0", "libusbk") and svc_name in ("usbprint", "winusb", "libusb0", "libusbk")):
+                    usb_by_id[key] = {
+                        "vid": vid,
+                        "pid": pid,
+                        "name": friendly,
+                        "service": svc_name,
+                    }
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(h_devs)
+
+        return present_queues, list(usb_by_id.values())
+    except Exception as e:
+        logger.debug(f"scan_live_pnp_printers failed: {e}")
+        return set(), []
+
+
+def detect_windows_printers(_pnp_result=None):
+    """Enumerates Windows printers via winspool.drv (EnumPrintersW + GetDefaultPrinterW) and cross-checks
+    live PnP USB/PrintQueue presence so unplugged printers are marked offline."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+
+        PRINTER_ENUM_LOCAL = 0x00000002
+        PRINTER_ENUM_CONNECTIONS = 0x00000004
+        PRINTER_ATTRIBUTE_WORK_OFFLINE = 0x00000400
+        PRINTER_STATUS_OFFLINE = 0x00000080
+        PRINTER_STATUS_NOT_AVAILABLE = 0x00001000
+
+        class PRINTER_INFO_2W(ctypes.Structure):
+            _fields_ = [
+                ("pServerName", wintypes.LPWSTR),
+                ("pPrinterName", wintypes.LPWSTR),
+                ("pShareName", wintypes.LPWSTR),
+                ("pPortName", wintypes.LPWSTR),
+                ("pDriverName", wintypes.LPWSTR),
+                ("pComment", wintypes.LPWSTR),
+                ("pLocation", wintypes.LPWSTR),
+                ("pDevMode", wintypes.LPVOID),
+                ("pSepFile", wintypes.LPWSTR),
+                ("pPrintProcessor", wintypes.LPWSTR),
+                ("pDatatype", wintypes.LPWSTR),
+                ("pParameters", wintypes.LPWSTR),
+                ("pSecurityDescriptor", wintypes.LPVOID),
+                ("Attributes", wintypes.DWORD),
+                ("Priority", wintypes.DWORD),
+                ("DefaultPriority", wintypes.DWORD),
+                ("StartTime", wintypes.DWORD),
+                ("UntilTime", wintypes.DWORD),
+                ("Status", wintypes.DWORD),
+                ("cJobs", wintypes.DWORD),
+                ("AveragePPM", wintypes.DWORD),
+            ]
+
+        winspool.EnumPrintersW.argtypes = [
+            wintypes.DWORD, wintypes.LPWSTR, wintypes.DWORD,
+            wintypes.LPBYTE, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ]
+        winspool.EnumPrintersW.restype = wintypes.BOOL
+        winspool.GetDefaultPrinterW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        winspool.GetDefaultPrinterW.restype = wintypes.BOOL
+
+        default_name = ""
+        cch = wintypes.DWORD(0)
+        winspool.GetDefaultPrinterW(None, ctypes.byref(cch))
+        if cch.value:
+            buf = ctypes.create_unicode_buffer(cch.value)
+            if winspool.GetDefaultPrinterW(buf, ctypes.byref(cch)):
+                default_name = buf.value.strip()
+
+        flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS
+        needed = wintypes.DWORD(0)
+        returned = wintypes.DWORD(0)
+        winspool.EnumPrintersW(flags, None, 2, None, 0, ctypes.byref(needed), ctypes.byref(returned))
+        if not needed.value:
+            return []
+
+        raw = (ctypes.c_byte * needed.value)()
+        if not winspool.EnumPrintersW(
+            flags, None, 2, ctypes.cast(raw, wintypes.LPBYTE), needed.value,
+            ctypes.byref(needed), ctypes.byref(returned),
+        ):
+            return []
+
+        present_queues, usb_devs = _pnp_result if _pnp_result is not None else scan_live_pnp_printers()
+        has_live_usbprint = any(d.get("service") == "usbprint" for d in usb_devs)
+
+        arr = ctypes.cast(raw, ctypes.POINTER(PRINTER_INFO_2W))
+        printers = []
+        for i in range(returned.value):
+            pi = arr[i]
+            name = (pi.pPrinterName or "").strip()
+            if not name:
+                continue
+            port = (pi.pPortName or "").strip()
+            driver = (pi.pDriverName or "").strip()
+            attrs = int(pi.Attributes)
+            status = int(pi.Status)
+
+            is_default = bool(default_name and name.lower() == default_name.lower())
+            is_virtual = bool(_VIRTUAL_PRINTER_RE.search(f"{name} {driver}")) or port.upper().startswith(_VIRTUAL_PORT_PREFIXES)
+            spool_offline = bool(attrs & PRINTER_ATTRIBUTE_WORK_OFFLINE) or bool(status & (PRINTER_STATUS_OFFLINE | PRINTER_STATUS_NOT_AVAILABLE))
+            if not is_virtual and port.upper().startswith("USB"):
+                if (present_queues and name.lower() not in present_queues) or not has_live_usbprint:
+                    spool_offline = True
+
+            is_offline = spool_offline and not is_virtual
+            is_connected = (not is_offline) and (not is_virtual)
+            is_thermal = (not is_virtual) and bool(_THERMAL_PRINTER_RE.search(f"{name} {driver}"))
+
+            printers.append({
+                "name": name,
+                "port": port,
+                "driver": driver,
+                "is_default": is_default,
+                "is_offline": is_offline,
+                "is_virtual": is_virtual,
+                "is_thermal": is_thermal,
+                "is_connected": is_connected,
+            })
+
+        printers.sort(key=lambda p: (
+            not p["is_connected"],
+            not (p["is_connected"] and p["is_thermal"]),
+            not p["is_default"],
+            p["is_virtual"],
+            p["name"].lower(),
+        ))
+        return printers
+    except Exception as e:
+        logger.debug(f"detect_windows_printers failed: {e}")
+        return []
+
+
+def choose_best_printer(win_printers, usb_devices, fallback_vid="04b8", fallback_pid="0202", usb_backend_available=True):
+    """Selects the best currently connected physical printer.
+    Never auto-selects offline printers or virtual PDF/XPS/OneNote printers."""
+    connected = [p for p in (win_printers or []) if p.get("is_connected") and not p.get("is_virtual")]
+    if connected:
+        thermal = [p for p in connected if p.get("is_thermal")]
+        if thermal:
+            thermal.sort(key=lambda p: (not p.get("is_default"), p.get("name", "").lower()))
+            chosen = thermal[0]
+            return {"backend": "windows", "printer_name": chosen["name"], "reason": "Connected thermal printer", "printer": chosen}
+        defaults = [p for p in connected if p.get("is_default")]
+        if defaults:
+            chosen = defaults[0]
+            return {"backend": "windows", "printer_name": chosen["name"], "reason": "Connected default printer", "printer": chosen}
+        chosen = connected[0]
+        return {"backend": "windows", "printer_name": chosen["name"], "reason": "Connected Windows printer", "printer": chosen}
+
+    if usb_backend_available and usb_devices:
+        fv = str(fallback_vid or "").strip().lower()
+        fp = str(fallback_pid or "").strip().lower()
+        for d in usb_devices:
+            if d.get("vid", "").lower() == fv and d.get("pid", "").lower() == fp:
+                return {"backend": "usb", "vid": d["vid"], "pid": d["pid"], "name": d.get("name", ""), "reason": "Connected USB POS printer"}
+        for d in usb_devices:
+            if d.get("service", "").lower() in ("winusb", "libusb0", "libusbk"):
+                return {"backend": "usb", "vid": d["vid"], "pid": d["pid"], "name": d.get("name", ""), "reason": "Connected USB POS printer"}
+        d = usb_devices[0]
+        return {"backend": "usb", "vid": d["vid"], "pid": d["pid"], "name": d.get("name", ""), "reason": "Connected USB POS printer"}
+
+    return None
+
+
+def build_escpos_raw_bytes(parts, copies=1, is_reprint=False, do_cut=True):
+    """Builds a raw ESC/POS byte payload (for Windows Spooler RAW mode) without needing libusb/Zadig."""
+    all_text = "\n".join([
+        parts.get("shop_name", ""),
+        parts.get("subtitle", ""),
+        parts.get("body_text", ""),
+        parts.get("status_banner", ""),
+        parts.get("footer", ""),
+    ])
+    has_non_ascii = any(ord(ch) > 127 for ch in all_text)
+
+    def _enc(text):
+        if has_non_ascii:
+            return text.encode("cp1256", errors="replace")
+        return text.encode("ascii", errors="replace")
+
+    buf = bytearray()
+    count = 1 if is_reprint else max(1, min(3, int(copies or 1)))
+    for _ in range(count):
+        buf.extend(b"\x1b@")  # ESC @ Initialize
+        if has_non_ascii:
+            buf.extend(b"\x1bt\x16")  # Select CP1256 / Arabic codepage on ESC/POS printers
+        # Shop name: center + bold + double width/height
+        buf.extend(b"\x1ba\x01\x1bE\x01\x1d!\x11")
+        buf.extend(_enc(parts.get("shop_name", "") + "\n"))
+        # Divider: center + bold + normal size
+        buf.extend(b"\x1d!\x00\x1ba\x01\x1bE\x01")
+        buf.extend(_enc(parts.get("divider", "") + "\n"))
+        if parts.get("subtitle"):
+            buf.extend(b"\x1ba\x01\x1bE\x00")
+            buf.extend(_enc(parts["subtitle"] + "\n"))
+        buf.extend(b"\n")
+        if is_reprint:
+            buf.extend(b"\x1ba\x01\x1bE\x01")
+            buf.extend(b"*** REPRINT ***\n\n")
+        if parts.get("body_text"):
+            buf.extend(b"\x1ba\x00\x1bE\x00\x1d!\x00")
+            buf.extend(_enc(parts["body_text"] + "\n\n"))
+        buf.extend(b"\x1ba\x01\x1bE\x01")
+        buf.extend(_enc(parts.get("status_banner", "") + "\n"))
+        if parts.get("footer"):
+            buf.extend(b"\x1ba\x01\x1bE\x00")
+            buf.extend(_enc("\n" + parts["footer"] + "\n"))
+        buf.extend(b"\n\n\n\n")
+        if do_cut:
+            buf.extend(b"\x1dV\x42\x00")  # GS V 66 0 partial cut
+    return bytes(buf)
+
+
+def print_windows_raw(printer_name, raw_bytes, doc_name="E-Wallets POS Receipt"):
+    """Sends raw ESC/POS bytes directly to an installed Windows printer via winspool.drv."""
+    if os.name != "nt":
+        raise RuntimeError("Windows spooler printing is only available on Windows.")
+    import ctypes
+    from ctypes import wintypes
+
+    winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+
+    class DOC_INFO_1W(ctypes.Structure):
+        _fields_ = [
+            ("pDocName", wintypes.LPWSTR),
+            ("pOutputFile", wintypes.LPWSTR),
+            ("pDatatype", wintypes.LPWSTR),
+        ]
+
+    winspool.OpenPrinterW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    winspool.OpenPrinterW.restype = wintypes.BOOL
+    winspool.StartDocPrinterW.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+    winspool.StartDocPrinterW.restype = wintypes.DWORD
+    winspool.StartPagePrinter.argtypes = [ctypes.c_void_p]
+    winspool.StartPagePrinter.restype = wintypes.BOOL
+    winspool.WritePrinter.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    winspool.WritePrinter.restype = wintypes.BOOL
+    winspool.EndPagePrinter.argtypes = [ctypes.c_void_p]
+    winspool.EndPagePrinter.restype = wintypes.BOOL
+    winspool.EndDocPrinter.argtypes = [ctypes.c_void_p]
+    winspool.EndDocPrinter.restype = wintypes.BOOL
+    winspool.ClosePrinter.argtypes = [ctypes.c_void_p]
+    winspool.ClosePrinter.restype = wintypes.BOOL
+
+    h_printer = ctypes.c_void_p()
+    if not winspool.OpenPrinterW(printer_name, ctypes.byref(h_printer), None):
+        raise OSError(ctypes.get_last_error(), f"OpenPrinterW failed for '{printer_name}'")
+    try:
+        di = DOC_INFO_1W(doc_name, None, "RAW")
+        job_id = winspool.StartDocPrinterW(h_printer, 1, ctypes.byref(di))
+        if job_id == 0:
+            raise OSError(ctypes.get_last_error(), f"StartDocPrinterW failed for '{printer_name}'")
+        try:
+            if not winspool.StartPagePrinter(h_printer):
+                raise OSError(ctypes.get_last_error(), f"StartPagePrinter failed for '{printer_name}'")
+            try:
+                written = wintypes.DWORD(0)
+                if not winspool.WritePrinter(h_printer, raw_bytes, len(raw_bytes), ctypes.byref(written)):
+                    raise OSError(ctypes.get_last_error(), f"WritePrinter failed for '{printer_name}'")
+                if written.value != len(raw_bytes):
+                    raise OSError(f"Incomplete write to '{printer_name}': {written.value}/{len(raw_bytes)} bytes")
+            finally:
+                winspool.EndPagePrinter(h_printer)
+        finally:
+            winspool.EndDocPrinter(h_printer)
+    finally:
+        winspool.ClosePrinter(h_printer)
+
+
+def print_windows_gdi(printer_name, parts, width_cols=32, copies=1, is_reprint=False, doc_name="E-Wallets POS Receipt"):
+    """Prints a formatted Unicode (Arabic + English) receipt via Windows GDI (gdi32.dll + user32.dll).
+    Works with any Windows thermal driver, office laser/inkjet printer, or PDF printer."""
+    if os.name != "nt":
+        raise RuntimeError("Windows GDI printing is only available on Windows.")
+    import ctypes
+    from ctypes import wintypes
+
+    gdi32 = ctypes.WinDLL("gdi32.dll", use_last_error=True)
+    user32 = ctypes.WinDLL("user32.dll", use_last_error=True)
+
+    class DOCINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_int),
+            ("lpszDocName", wintypes.LPCWSTR),
+            ("lpszOutput", wintypes.LPCWSTR),
+            ("lpszDatatype", wintypes.LPCWSTR),
+            ("fwType", wintypes.DWORD),
+        ]
+
+    gdi32.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+    gdi32.CreateDCW.restype = ctypes.c_void_p
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.restype = wintypes.BOOL
+    gdi32.StartDocW.argtypes = [ctypes.c_void_p, ctypes.POINTER(DOCINFOW)]
+    gdi32.StartDocW.restype = ctypes.c_int
+    gdi32.EndDoc.argtypes = [ctypes.c_void_p]
+    gdi32.EndDoc.restype = ctypes.c_int
+    gdi32.StartPage.argtypes = [ctypes.c_void_p]
+    gdi32.StartPage.restype = ctypes.c_int
+    gdi32.EndPage.argtypes = [ctypes.c_void_p]
+    gdi32.EndPage.restype = ctypes.c_int
+    gdi32.GetDeviceCaps.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    gdi32.GetDeviceCaps.restype = ctypes.c_int
+    gdi32.SetBkMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    gdi32.SetBkMode.restype = ctypes.c_int
+    gdi32.SetTextColor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    gdi32.SetTextColor.restype = wintypes.DWORD
+    gdi32.CreateFontW.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPCWSTR,
+    ]
+    gdi32.CreateFontW.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    user32.DrawTextW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT), wintypes.UINT]
+    user32.DrawTextW.restype = ctypes.c_int
+
+    HORZRES, VERTRES, LOGPIXELSX, LOGPIXELSY = 8, 10, 88, 90
+    DT_LEFT, DT_CENTER, DT_WORDBREAK, DT_CALCRECT, DT_NOPREFIX = 0x0000, 0x0001, 0x0010, 0x0400, 0x0800
+
+    hdc = gdi32.CreateDCW("WINSPOOL", printer_name, None, None)
+    if not hdc:
+        raise OSError(ctypes.get_last_error(), f"CreateDCW failed for '{printer_name}'")
+
+    try:
+        di = DOCINFOW()
+        di.cbSize = ctypes.sizeof(DOCINFOW)
+        di.lpszDocName = doc_name
+        di.lpszOutput = None
+        di.lpszDatatype = None
+        di.fwType = 0
+        if gdi32.StartDocW(hdc, ctypes.byref(di)) <= 0:
+            raise OSError(ctypes.get_last_error(), f"StartDocW failed for '{printer_name}'")
+
+        try:
+            horz_res = max(180, gdi32.GetDeviceCaps(hdc, HORZRES))
+            vert_res = max(200, gdi32.GetDeviceCaps(hdc, VERTRES))
+            dpi_x = max(72, gdi32.GetDeviceCaps(hdc, LOGPIXELSX))
+            dpi_y = max(72, gdi32.GetDeviceCaps(hdc, LOGPIXELSY))
+            cols = max(24, min(64, int(width_cols or 32)))
+            strip_w = min(horz_res, max(180, int((2.15 if cols <= 34 else 2.95) * dpi_x)))
+            pad = max(4, int(0.06 * dpi_x))
+            x0 = max(4, int(0.15 * dpi_x)) if horz_res > int(3.5 * dpi_x) else pad
+            x1 = min(horz_res - pad, x0 + strip_w - 2 * pad)
+            if x1 <= x0 + 60:
+                x0, x1 = 4, horz_res - 4
+
+            base_h = max(12, int((x1 - x0) / max(cols * 0.62, 16)))
+            title_h = max(16, int(base_h * 1.45))
+
+            font_title = gdi32.CreateFontW(-title_h, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, "Consolas")
+            font_bold = gdi32.CreateFontW(-base_h, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, "Consolas")
+            font_reg = gdi32.CreateFontW(-base_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, "Consolas")
+
+            blocks = [
+                (parts.get("shop_name", ""), font_title, DT_CENTER),
+                (parts.get("divider", ""), font_bold, DT_CENTER),
+            ]
+            if parts.get("subtitle"):
+                blocks.append((parts["subtitle"], font_reg, DT_CENTER))
+            blocks.append(("", font_reg, DT_LEFT))
+            if is_reprint:
+                blocks.append(("*** REPRINT ***", font_bold, DT_CENTER))
+                blocks.append(("", font_reg, DT_LEFT))
+            if parts.get("body_text"):
+                for line in parts["body_text"].splitlines():
+                    blocks.append((line, font_reg, DT_LEFT))
+                blocks.append(("", font_reg, DT_LEFT))
+            for line in parts.get("status_banner", "").splitlines():
+                blocks.append((line, font_bold, DT_CENTER))
+            if parts.get("footer"):
+                blocks.append(("", font_reg, DT_LEFT))
+                for line in parts["footer"].splitlines():
+                    blocks.append((line, font_reg, DT_CENTER))
+
+            count = 1 if is_reprint else max(1, min(3, int(copies or 1)))
+            try:
+                for _ in range(count):
+                    if gdi32.StartPage(hdc) <= 0:
+                        raise OSError(ctypes.get_last_error(), f"StartPage failed for '{printer_name}'")
+                    try:
+                        gdi32.SetBkMode(hdc, 1)
+                        gdi32.SetTextColor(hdc, 0x000000)
+                        top_margin = max(6, int(0.08 * dpi_y))
+                        y = top_margin
+                        line_gap = max(2, int(base_h * 0.2))
+                        old_font = gdi32.SelectObject(hdc, font_reg)
+                        try:
+                            for text_line, fnt, align_flag in blocks:
+                                if not text_line:
+                                    y += int(base_h * 0.7)
+                                    continue
+                                gdi32.SelectObject(hdc, fnt)
+                                rc_calc = wintypes.RECT(x0, y, x1, y + base_h)
+                                flags = align_flag | DT_WORDBREAK | DT_NOPREFIX
+                                h_px = user32.DrawTextW(hdc, text_line, -1, ctypes.byref(rc_calc), flags | DT_CALCRECT)
+                                h_px = max(base_h, h_px)
+                                if y + h_px > vert_res - top_margin:
+                                    gdi32.EndPage(hdc)
+                                    gdi32.StartPage(hdc)
+                                    gdi32.SetBkMode(hdc, 1)
+                                    gdi32.SetTextColor(hdc, 0x000000)
+                                    gdi32.SelectObject(hdc, fnt)
+                                    y = top_margin
+                                rc_draw = wintypes.RECT(x0, y, x1, y + h_px + line_gap)
+                                user32.DrawTextW(hdc, text_line, -1, ctypes.byref(rc_draw), flags)
+                                y += h_px + line_gap
+                        finally:
+                            if old_font:
+                                gdi32.SelectObject(hdc, old_font)
+                    finally:
+                        gdi32.EndPage(hdc)
+            finally:
+                for fnt in (font_title, font_bold, font_reg):
+                    if fnt:
+                        gdi32.DeleteObject(fnt)
+        finally:
+            gdi32.EndDoc(hdc)
+    finally:
+        gdi32.DeleteDC(hdc)
+
+
 class EWalletsPOSApp:
     def __init__(self, root):
         self.root = root
@@ -589,6 +1205,11 @@ class EWalletsPOSApp:
         self.build_settings()
         self.load_history_to_dashboard()
 
+        try:
+            self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed)
+        except Exception:
+            pass
+
         self._bind_shortcuts()
         self.check_security_warnings()
 
@@ -597,6 +1218,7 @@ class EWalletsPOSApp:
         # Start background Sheets Queue Worker
         self.start_sheets_worker()
         self.root.after(60000, self.daily_tick)
+        self.root.after(4000, self._printer_hotplug_tick)
 
     def _configure_styles(self):
         style = ttk.Style()
@@ -730,6 +1352,9 @@ class EWalletsPOSApp:
             "notifications_enabled": True,
             "sheets_enabled": False,
             "sheet_name": "VFCash_Log",
+            "printer_mode": "auto",
+            "printer_name": "",
+            "printer_win_datatype": "gdi",
             "printer_vid": "04b8",
             "printer_pid": "0202",
             # Editable receipt settings
@@ -1282,12 +1907,28 @@ class EWalletsPOSApp:
             sms_box.delete("1.0", tk.END)
             sms_box.insert("1.0", sample)
 
+        def load_sample_bal_ar():
+            rand_tx = str(int(time.time() * 1000))[-12:]
+            cur_bal = self.security_db.get("balances", {}).get("VF-CASH", 38.04)
+            now_stamp = datetime.now().strftime("%H:%M %y-%m-%d")
+            sample = (
+                f"رصيد حسابك في فودافون كاش الحالي {cur_bal:.2f} جنيه.\n"
+                f"تاريخ العملية: {now_stamp}\n"
+                f"رقم العملية: {rand_tx}.\n"
+                "دلوقتي تقدر تتابع المتبقي من الحد اليومي والشهري لمحفظتك بسهولة من خلال:\n"
+                "http://vf.eg/vfcash?id=WalletLimits"
+            )
+            sender_var.set("VF-CASH")
+            sms_box.delete("1.0", tk.END)
+            sms_box.insert("1.0", sample)
+
         load_sample_ar()
 
         actions = tk.Frame(body, bg=THEME["bg_card"])
         actions.pack(fill="x")
-        ttk.Button(actions, text="Load Arabic Payment Sample", command=load_sample_ar).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="Load Balance Reply Sample", command=load_sample_bal).pack(side="left")
+        ttk.Button(actions, text="Arabic Payment", command=load_sample_ar).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Arabic Balance", command=load_sample_bal_ar).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="English Balance", command=load_sample_bal).pack(side="left")
 
         def run_sim():
             self.process_sms(sender_var.get().strip(), sms_box.get("1.0", tk.END).strip())
@@ -1883,24 +2524,102 @@ class EWalletsPOSApp:
         ).pack(side="left")
 
         # --- Card 3: Printer & Desktop Notifications ---
-        hw_frame = ttk.LabelFrame(scrollable_frame, text=" 3. Thermal USB Printer & Desktop Alerts ", padding=14)
+        hw_frame = ttk.LabelFrame(scrollable_frame, text=" 3. Receipt Printer (Windows Auto-Detect) & Desktop Alerts ", padding=14)
         hw_frame.pack(fill="x", pady=(0, 12))
+
+        self._win_printer_map = {}
+        self._usb_device_map = {}
+        self._last_printer_sig = None
+
+        pmode_row = tk.Frame(hw_frame, bg=THEME["bg_card"])
+        pmode_row.pack(fill="x", pady=(0, 6))
+        tk.Label(pmode_row, text="Printer Mode:", font=("Segoe UI", 10, "bold"), bg=THEME["bg_card"]).pack(side="left", padx=(0, 10))
+        self.printer_mode_var = tk.StringVar(value=str(self.settings.get("printer_mode", "auto")))
+        ttk.Radiobutton(
+            pmode_row,
+            text="Auto-Detect Connected Printer (Recommended)",
+            variable=self.printer_mode_var,
+            value="auto",
+            command=self._sync_printer_ui_state,
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            pmode_row,
+            text="Specific Windows Printer",
+            variable=self.printer_mode_var,
+            value="windows",
+            command=self._sync_printer_ui_state,
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            pmode_row,
+            text="Direct USB ESC/POS (VID/PID)",
+            variable=self.printer_mode_var,
+            value="usb",
+            command=self._sync_printer_ui_state,
+        ).pack(side="left")
+
+        status_row = tk.Frame(hw_frame, bg=THEME["bg_card"])
+        status_row.pack(fill="x", pady=(0, 8))
+        self.printer_status_lbl = tk.Label(
+            status_row,
+            text="Scanning Windows printers...",
+            font=("Segoe UI", 9, "bold"),
+            bg="#F1F5F9",
+            fg=THEME["fg_secondary"],
+            padx=10,
+            pady=4,
+            anchor="w",
+        )
+        self.printer_status_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(status_row, text="🔍 Scan Printers", command=self.refresh_detected_printers).pack(side="left", padx=(0, 6))
+        ttk.Button(status_row, text="🖨 Test Printer", command=self.test_print_sample).pack(side="left")
+
+        win_p_row = tk.Frame(hw_frame, bg=THEME["bg_card"])
+        win_p_row.pack(fill="x", pady=4)
+        tk.Label(win_p_row, text="Windows Printer:", bg=THEME["bg_card"]).pack(side="left")
+        self.win_printer_var = tk.StringVar(value="")
+        self.win_printer_combo = ttk.Combobox(win_p_row, textvariable=self.win_printer_var, state="readonly", width=44)
+        self.win_printer_combo.pack(side="left", padx=(6, 14))
+
+        tk.Label(win_p_row, text="Print Format:", bg=THEME["bg_card"]).pack(side="left")
+        self._win_datatype_labels = {
+            "gdi": "Windows Driver (Unicode / Arabic)",
+            "raw": "ESC/POS RAW (Thermal Cutter)",
+        }
+        cur_dt = str(self.settings.get("printer_win_datatype", "gdi")).lower()
+        self.win_datatype_var = tk.StringVar(value=self._win_datatype_labels.get(cur_dt, self._win_datatype_labels["gdi"]))
+        self.win_datatype_combo = ttk.Combobox(
+            win_p_row,
+            textvariable=self.win_datatype_var,
+            values=list(self._win_datatype_labels.values()),
+            state="readonly",
+            width=30,
+        )
+        self.win_datatype_combo.pack(side="left", padx=(6, 0))
 
         p_row = tk.Frame(hw_frame, bg=THEME["bg_card"])
         p_row.pack(fill="x", pady=4)
-        tk.Label(p_row, text="USB Vendor ID (Hex):", bg=THEME["bg_card"]).pack(side="left")
-        self.printer_vid_entry = ttk.Entry(p_row, width=10)
+        tk.Label(p_row, text="Direct USB VID (Hex):", bg=THEME["bg_card"]).pack(side="left")
+        self.printer_vid_entry = ttk.Entry(p_row, width=8)
         self.printer_vid_entry.insert(0, self.settings.get("printer_vid", "04b8"))
-        self.printer_vid_entry.pack(side="left", padx=(6, 16))
+        self.printer_vid_entry.pack(side="left", padx=(6, 12))
 
-        tk.Label(p_row, text="Product ID (Hex):", bg=THEME["bg_card"]).pack(side="left")
-        self.printer_pid_entry = ttk.Entry(p_row, width=10)
+        tk.Label(p_row, text="PID (Hex):", bg=THEME["bg_card"]).pack(side="left")
+        self.printer_pid_entry = ttk.Entry(p_row, width=8)
         self.printer_pid_entry.insert(0, self.settings.get("printer_pid", "0202"))
-        self.printer_pid_entry.pack(side="left", padx=(6, 16))
-        ttk.Button(p_row, text="🖨 Test Printer", command=self.test_print_sample).pack(side="left")
+        self.printer_pid_entry.pack(side="left", padx=(6, 12))
+
+        tk.Label(p_row, text="Detected USB:", bg=THEME["bg_card"]).pack(side="left")
+        self.usb_device_var = tk.StringVar(value="")
+        self.usb_device_combo = ttk.Combobox(p_row, textvariable=self.usb_device_var, state="readonly", width=28)
+        self.usb_device_combo.pack(side="left", padx=(6, 6))
+        self.usb_apply_btn = ttk.Button(p_row, text="Apply VID/PID", command=self._apply_selected_usb_device)
+        self.usb_apply_btn.pack(side="left")
 
         self.notifications_var = tk.BooleanVar(value=bool(self.settings.get("notifications_enabled", True)))
-        ttk.Checkbutton(hw_frame, text="Show Windows desktop toast notifications on incoming payments", variable=self.notifications_var).pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(hw_frame, text="Show Windows desktop toast notifications on incoming payments", variable=self.notifications_var).pack(anchor="w", pady=(8, 0))
+
+        self.refresh_detected_printers(initial=True)
+        self._sync_printer_ui_state()
 
         # --- Card 4: Google Sheets Cloud Backup ---
         sheets_frame = ttk.LabelFrame(scrollable_frame, text=" 4. Google Sheets Cloud Sync & Local Data ", padding=14)
@@ -1947,6 +2666,152 @@ class EWalletsPOSApp:
             self.port_entry.configure(state="disabled" if is_serial else "normal")
         except Exception:
             pass
+
+    def _on_notebook_tab_changed(self, event=None):
+        try:
+            if hasattr(self, "tab_settings") and self.notebook.select() == str(self.tab_settings):
+                self.refresh_detected_printers(quiet=True)
+        except Exception:
+            pass
+
+    def _printer_hotplug_tick(self):
+        try:
+            if hasattr(self, "notebook") and hasattr(self, "tab_settings"):
+                if self.notebook.select() == str(self.tab_settings):
+                    self.refresh_detected_printers(quiet=True)
+        except Exception:
+            pass
+        try:
+            self.root.after(4000, self._printer_hotplug_tick)
+        except Exception:
+            pass
+
+    def _sync_printer_ui_state(self):
+        if not hasattr(self, "printer_mode_var"):
+            return
+        pmode = self.printer_mode_var.get()
+        try:
+            self.win_printer_combo.configure(state="readonly" if pmode == "windows" else "disabled")
+            self.win_datatype_combo.configure(state="readonly" if pmode in ("auto", "windows") else "disabled")
+            usb_state = "normal" if pmode == "usb" else "disabled"
+            self.printer_vid_entry.configure(state=usb_state)
+            self.printer_pid_entry.configure(state=usb_state)
+            self.usb_device_combo.configure(state="readonly" if pmode == "usb" else "disabled")
+            self.usb_apply_btn.configure(state="normal" if pmode == "usb" else "disabled")
+        except Exception:
+            pass
+
+    def _apply_selected_usb_device(self):
+        sel = self.usb_device_var.get() if hasattr(self, "usb_device_var") else ""
+        dev = getattr(self, "_usb_device_map", {}).get(sel)
+        if not dev:
+            return
+        self.printer_vid_entry.delete(0, tk.END)
+        self.printer_vid_entry.insert(0, dev["vid"])
+        self.printer_pid_entry.delete(0, tk.END)
+        self.printer_pid_entry.insert(0, dev["pid"])
+        if hasattr(self, "settings_feedback_lbl"):
+            self.settings_feedback_lbl.config(
+                text=f"✓ Applied USB printer VID={dev['vid']} PID={dev['pid']} ({dev['name']}). Click 'Save All Settings'.",
+                fg=THEME["success_fg"],
+            )
+
+    def refresh_detected_printers(self, initial=False, quiet=False):
+        """Scans Windows installed printers & live plugged-in USB printers and updates the Settings UI."""
+        pnp = scan_live_pnp_printers()
+        win_printers = detect_windows_printers(pnp)
+        usb_devices = pnp[1]
+
+        sig = (
+            tuple((p["name"], p["is_connected"], p["is_offline"], p["is_default"]) for p in win_printers),
+            tuple((d["vid"], d["pid"], d["service"]) for d in usb_devices),
+        )
+        if quiet and not initial and sig == getattr(self, "_last_printer_sig", None):
+            return
+        self._last_printer_sig = sig
+
+        # Populate Windows printer dropdown
+        self._win_printer_map = {}
+        labels = []
+        saved_name = str(self.settings.get("printer_name", "")).strip()
+        cur_sel_name = self._win_printer_map.get(self.win_printer_var.get(), "") if hasattr(self, "win_printer_var") else ""
+        target_name = cur_sel_name or saved_name
+
+        matched_label = ""
+        for p in win_printers:
+            if p["is_connected"]:
+                icon = "●"
+                st = "Connected · Default" if p["is_default"] else "Connected"
+            elif p["is_virtual"]:
+                icon = "◇"
+                st = "Virtual"
+            else:
+                icon = "○"
+                st = "Offline"
+            port_part = f" ({p['port']})" if p.get("port") else ""
+            lbl = f"{icon} {p['name']}{port_part} [{st}]"
+            self._win_printer_map[lbl] = p["name"]
+            labels.append(lbl)
+            if target_name and p["name"].lower() == target_name.lower():
+                matched_label = lbl
+
+        if hasattr(self, "win_printer_combo"):
+            self.win_printer_combo["values"] = labels
+            if matched_label:
+                self.win_printer_var.set(matched_label)
+            elif labels and not self.win_printer_var.get():
+                self.win_printer_var.set(labels[0])
+
+        # Populate live USB POS hardware dropdown
+        self._usb_device_map = {}
+        usb_labels = []
+        for d in usb_devices:
+            lbl = f"{d['name']} ({d['vid']}:{d['pid']})"
+            self._usb_device_map[lbl] = d
+            usb_labels.append(lbl)
+        if hasattr(self, "usb_device_combo"):
+            self.usb_device_combo["values"] = usb_labels
+            if usb_labels:
+                self.usb_device_var.set(usb_labels[0])
+            else:
+                self.usb_device_var.set("No direct USB printer detected")
+
+        # Update live auto-detect status banner
+        best = choose_best_printer(
+            win_printers,
+            usb_devices,
+            fallback_vid=self.settings.get("printer_vid", "04b8"),
+            fallback_pid=self.settings.get("printer_pid", "0202"),
+            usb_backend_available=(Usb is not None),
+        )
+        connected_count = sum(1 for p in win_printers if p["is_connected"])
+        if hasattr(self, "printer_status_lbl"):
+            if best and best["backend"] == "windows":
+                p_info = best.get("printer", {})
+                port_txt = f" on {p_info['port']}" if p_info.get("port") else ""
+                self.printer_status_lbl.config(
+                    text=f"✓ Auto-Detected: {best['printer_name']}{port_txt} ({best['reason']})",
+                    bg=THEME["success_bg"],
+                    fg=THEME["success_fg"],
+                )
+            elif best and best["backend"] == "usb":
+                self.printer_status_lbl.config(
+                    text=f"✓ Auto-Detected USB: {best['name']} (VID {best['vid']} / PID {best['pid']})",
+                    bg=THEME["success_bg"],
+                    fg=THEME["success_fg"],
+                )
+            else:
+                self.printer_status_lbl.config(
+                    text=f"⚠ No connected physical printer detected ({len(win_printers)} installed in Windows, {connected_count} online). Plug in a printer or pick one below.",
+                    bg=THEME["warning_bg"],
+                    fg=THEME["warning_fg"],
+                )
+
+        if not initial and not quiet and hasattr(self, "settings_feedback_lbl"):
+            self.settings_feedback_lbl.config(
+                text=f"Printer scan complete: {connected_count} connected physical printer(s), {len(win_printers)} total in Windows.",
+                fg=THEME["primary"],
+            )
 
     def _toggle_api_key_visibility(self):
         self._key_visible = not getattr(self, "_key_visible", False)
@@ -2162,12 +3027,34 @@ class EWalletsPOSApp:
                 messagebox.showerror("Invalid Amount Limits", "Min and Max allowed amounts must be valid positive numbers (Min <= Max).")
                 return False
 
-            try:
-                int(self.printer_vid_entry.get().strip(), 16)
-                int(self.printer_pid_entry.get().strip(), 16)
-            except ValueError:
-                messagebox.showerror("Invalid Printer IDs", "Printer Vendor ID (VID) and Product ID (PID) must be valid hexadecimal numbers (e.g. 04b8 and 0202).")
+            pmode = self.printer_mode_var.get() if hasattr(self, "printer_mode_var") else "auto"
+            raw_vid = self.printer_vid_entry.get().strip() or "04b8"
+            raw_pid = self.printer_pid_entry.get().strip() or "0202"
+            if pmode == "usb":
+                try:
+                    int(raw_vid, 16)
+                    int(raw_pid, 16)
+                except ValueError:
+                    messagebox.showerror("Invalid Printer IDs", "Printer Vendor ID (VID) and Product ID (PID) must be valid hexadecimal numbers (e.g. 04b8 and 0202).")
+                    return False
+            else:
+                try:
+                    int(raw_vid, 16)
+                except ValueError:
+                    raw_vid = "04b8"
+                try:
+                    int(raw_pid, 16)
+                except ValueError:
+                    raw_pid = "0202"
+
+            sel_printer_label = self.win_printer_var.get() if hasattr(self, "win_printer_var") else ""
+            sel_printer_name = getattr(self, "_win_printer_map", {}).get(sel_printer_label, self.settings.get("printer_name", ""))
+            if pmode == "windows" and not sel_printer_name:
+                messagebox.showerror("No Printer Selected", "Select an installed Windows printer or switch to Auto-Detect Connected Printer.")
                 return False
+
+            dt_label = self.win_datatype_var.get() if hasattr(self, "win_datatype_var") else ""
+            sel_datatype = "raw" if "RAW" in dt_label.upper() else "gdi"
 
             enabled_wallets = [w for w, var in self.wallet_vars.items() if var.get()]
             if not enabled_wallets:
@@ -2202,8 +3089,11 @@ class EWalletsPOSApp:
                 "notifications_enabled": self.notifications_var.get(),
                 "sheets_enabled": self.sheets_enabled_var.get(),
                 "sheet_name": self.sheet_name_entry.get().strip() or "VFCash_Log",
-                "printer_vid": self.printer_vid_entry.get().strip(),
-                "printer_pid": self.printer_pid_entry.get().strip(),
+                "printer_mode": pmode,
+                "printer_name": sel_printer_name,
+                "printer_win_datatype": sel_datatype,
+                "printer_vid": raw_vid,
+                "printer_pid": raw_pid,
                 "auto_print_enabled": self.auto_print_var.get() if hasattr(self, "auto_print_var") else True,
                 "print_on_review": self.print_review_var.get() if hasattr(self, "print_review_var") else True,
                 "receipt_copies": self.receipt_copies_var.get() if hasattr(self, "receipt_copies_var") else "1",
@@ -2373,21 +3263,13 @@ class EWalletsPOSApp:
         if self.settings.get("verify_require_arm", False) and now > self.verify_armed_until:
             logger.info(f"Balance reply from {wallet} ignored: 'Expect balance check' was not pressed.")
             return
-        dm = re.search(r"Trx\s*date\s*[:：]?\s*(\d{1,2}-\d{1,2}-\d{2,4}\s+\d{1,2}:\d{2})", norm_text, re.IGNORECASE)
-        if dm:
-            stamp = None
-            for fmt in ("%d-%m-%y %H:%M", "%d-%m-%Y %H:%M"):
-                try:
-                    stamp = datetime.strptime(dm.group(1), fmt)
-                    break
-                except ValueError:
-                    pass
-            if stamp is not None:
-                age = (datetime.now() - stamp).total_seconds()
-                if age > VERIFY_MAX_AGE_SEC or age < -300:
-                    logger.warning(f"Balance reply from {wallet} ignored: stale/odd timestamp ({dm.group(1)}).")
-                    return
-        tm = re.search(r"(?:Trx\s*ID|رقم\s*العملية)\s*[:：]?\s*(\d{6,20})", norm_text, re.IGNORECASE)
+        raw_stamp, stamp = parse_balance_sms_timestamp(norm_text)
+        if stamp is not None:
+            age = (datetime.now() - stamp).total_seconds()
+            if age > VERIFY_MAX_AGE_SEC or age < -300:
+                logger.warning(f"Balance reply from {wallet} ignored: stale/odd timestamp ({raw_stamp}).")
+                return
+        tm = _TXN_ID_RE.search(norm_text)
         with self.state_lock:
             if tm:
                 key = f"BAL_{wallet}_{tm.group(1)}"
@@ -2849,13 +3731,67 @@ class EWalletsPOSApp:
             copies = max(1, min(3, int(self.settings.get("receipt_copies", 1))))
         except (TypeError, ValueError):
             copies = 1
+        try:
+            width_cols = max(24, min(64, int(self.settings.get("receipt_width", 32))))
+        except (TypeError, ValueError):
+            width_cols = 32
         do_cut = bool(self.settings.get("receipt_cut", True))
+        pmode = str(self.settings.get("printer_mode", "auto")).lower()
+        win_datatype = str(self.settings.get("printer_win_datatype", "gdi")).lower()
 
         try:
+            target = None
+            if pmode == "auto":
+                pnp = scan_live_pnp_printers()
+                win_printers = detect_windows_printers(pnp)
+                target = choose_best_printer(
+                    win_printers,
+                    pnp[1],
+                    fallback_vid=self.settings.get("printer_vid", "04b8"),
+                    fallback_pid=self.settings.get("printer_pid", "0202"),
+                    usb_backend_available=(Usb is not None),
+                )
+                if target is None:
+                    raise RuntimeError(
+                        "No connected physical printer detected in Windows. "
+                        "Plug in and turn on your printer, or choose a specific printer in Settings."
+                    )
+            elif pmode == "windows":
+                p_name = str(self.settings.get("printer_name", "")).strip()
+                if not p_name:
+                    raise RuntimeError("No Windows printer selected in Settings.")
+                target = {"backend": "windows", "printer_name": p_name, "reason": "Selected Windows printer"}
+            else:
+                target = {
+                    "backend": "usb",
+                    "vid": str(self.settings.get("printer_vid", "04b8")).strip(),
+                    "pid": str(self.settings.get("printer_pid", "0202")).strip(),
+                    "reason": "Direct USB ESC/POS",
+                }
+
+            if target["backend"] == "windows":
+                p_name = target["printer_name"]
+                if win_datatype == "raw":
+                    raw_bytes = build_escpos_raw_bytes(parts, copies=copies, is_reprint=is_reprint, do_cut=do_cut)
+                    print_windows_raw(p_name, raw_bytes, doc_name=f"POS Receipt {trans_id}")
+                else:
+                    print_windows_gdi(
+                        p_name,
+                        parts,
+                        width_cols=width_cols,
+                        copies=copies,
+                        is_reprint=is_reprint,
+                        doc_name=f"POS Receipt {trans_id}",
+                    )
+                logger.info(
+                    f"Printed receipt for {trans_id} via Windows printer '{p_name}' ({win_datatype}, {target['reason']})"
+                )
+                return
+
             if Usb is None:
                 raise RuntimeError(f"python-escpos unavailable: {_ESCPOS_IMPORT_ERROR}")
-            vid = int(self.settings.get("printer_vid", "04b8"), 16)
-            pid = int(self.settings.get("printer_pid", "0202"), 16)
+            vid = int(target["vid"], 16)
+            pid = int(target["pid"], 16)
 
             p = Usb(vid, pid)
             for _ in range(1 if is_reprint else copies):
@@ -2886,14 +3822,14 @@ class EWalletsPOSApp:
                 if do_cut:
                     p.cut()
             p.close()
-            logger.info(f"Printed receipt for {trans_id} (Review: {needs_review}, Reprint: {is_reprint})")
+            logger.info(f"Printed receipt for {trans_id} via USB {target['vid']}:{target['pid']} (Review: {needs_review}, Reprint: {is_reprint})")
         except Exception as e:
             logger.error(f"Printer failed on txn {trans_id}: {e}", exc_info=True)
             self.root.after(
                 0,
                 messagebox.showwarning,
                 "Printer Error",
-                f"Failed to print receipt for {trans_id}!\nPlease check printer USB connection and VID/PID in Settings.",
+                f"Failed to print receipt for {trans_id}!\n{e}\n\nCheck your connected printer in Settings → Receipt Printer.",
             )
 
     # ==========================================

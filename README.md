@@ -14,7 +14,7 @@ A cashier POS desktop app that reads incoming "payment received" SMS messages fr
 - **Crash-Safe & Replay-Proof Persistence:** Atomic JSON writes (`.tmp` + `fsync` + `os.replace`) prevent power-cut corruption, backed by a local `sqlite3` WAL ledger (`seen_txns.sqlite`) for permanent historical transaction ID replay protection and Windows `icacls` file ACL lockdown.
 - **Modern Cashier UI / UX (3 Tabs):**
   - **Dashboard:** Per-wallet KPI cards (daily total + tracked wallet balance), pending-review alert counter, instant search (Txn ID / phone / customer name / amount), status filter, row inspector, and built-in **Simulate SMS** tester (`F5` Start/Stop, `Ctrl+Enter` Approve, `Ctrl+P` Reprint).
-  - **Receipt Designer:** Live thermal paper preview (`58mm` / `80mm`), customizable store header/subtitle/banners/footer, optional sender phone masking, customer name toggle, deferred printing on `REVIEW`, or a full free-form custom template (`{wallet}`, `{amount}`, `{sender}`, `{sender_name}`, `{txn_id}`, `{date}`, `{time}`, `{divider}`).
+  - **Receipt Designer & Auto-Detected Windows Printing:** Automatically discovers connected Windows printers (`winspool.drv` + live Plug-and-Play USB status — preferring connected thermal printers and skipping offline/virtual PDF queues), supports both **Windows Driver (Unicode / Arabic)** and **ESC/POS RAW (Thermal Cutter)** modes plus legacy Direct USB `VID:PID`, with live thermal paper preview (`58mm` / `80mm`), customizable branding/banners/footer, optional sender phone masking, deferred printing on `REVIEW`, or a full custom template.
   - **Settings & Controls:** One-click COM port scanner, baud/poll tuning, auto-detected LAN webhook URL + show/hide/copy API key, per-wallet enable toggles, min/max amount bounds, balance tolerance, and baseline reset after ATM cash-outs.
 
 ## Pair Your Phone in 5 Seconds (QR)
@@ -26,7 +26,7 @@ A cashier POS desktop app that reads incoming "payment received" SMS messages fr
 Hardened against 1,500+ real Vodafone Cash carrier messages:
 - **Incoming Customer Payments (`incoming`):** Arabic (`تم استلام مبلغ ...`) and English (`Received EGP... from 0020... Ref: ... Available Balance: ...`) P2P receipts, plus optional InstaPay/Fawry/ATM deposits.
 - **Non-Sale Credits & Debits (`credit` / `debit`):** Outgoing transfers (`تم تحويل` / `transferred to`), bill/Fawry payments (`تم دفع`), ATM withdrawals (`تم سحب`), mobile recharges (`تم شحن` / `recharged`), refunds (`تم استرجاع`), and cashback/cash-in deposits (`تم إيداع`). Never logged as customer sales — optionally used by **Ledger Baseline Sync** to keep the tracked wallet balance accurate only when the balance chain matches (preserving anti-spoof continuity checks).
-- **Balance-Inquiry Replies (`balance`):** Official Arabic/English balance replies used to auto-confirm pending `REVIEW` sales.
+- **Balance-Inquiry Replies (`balance`):** Official English (`Your current Vodafone Cash balance is ...`) and Arabic (`رصيد حسابك في فودافون كاش الحالي ...` / `رصيد محفظتك الحالي ...` with both `HH:MM YY-MM-DD` and `DD-MM-YY HH:MM` timestamps) balance replies used to auto-confirm pending `REVIEW` sales and refresh wallet baselines.
 - **Ignored (`otp` / `info`):** OTPs/ATM PINs (`الرقم السري`, `OTP`), confirmation prompts (`لتأكيد`), failed/insufficient-balance notices, bill reminders, and promos.
 
 ## Run from Source
