@@ -25,6 +25,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,6 +66,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var activityLogText: TextView
 
     private var keyVisible = false
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val c = result.contents
+        if (c.isNullOrBlank()) {
+            setFeedback("QR scan cancelled.", isError = true)
+        } else if (!applyPairingString(c)) {
+            setFeedback("Not an E-Wallets POS pairing QR. On the PC open Settings → Pair Phone (QR).", isError = true)
+        }
+    }
 
     private val refreshReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -141,6 +152,7 @@ class MainActivity : AppCompatActivity() {
         grantSmsBtn.setOnClickListener { requestSmsAndNotificationPermissions() }
         batteryBtn.setOnClickListener { requestUnrestrictedBattery() }
 
+        findViewById<Button>(R.id.btnScanQr).setOnClickListener { launchQrScanner() }
         findViewById<Button>(R.id.btnPastePairing).setOnClickListener { pastePairingFromClipboard() }
         toggleKeyBtn.setOnClickListener { toggleApiKeyVisibility() }
         findViewById<Button>(R.id.btnSaveAndPing).setOnClickListener { saveConfigAndPingPos() }
@@ -202,11 +214,20 @@ class MainActivity : AppCompatActivity() {
         applyPairingString(dataStr)
     }
 
+    private fun launchQrScanner() {
+        val options = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("Point the camera at the QR code on the Desktop POS")
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+        qrScanLauncher.launch(options)
+    }
+
     private fun pastePairingFromClipboard() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
         if (clipText.isNullOrEmpty()) {
-            setFeedback("Clipboard is empty. Click 'Copy Pairing Code' in Desktop POS Settings first.", isError = true)
+            setFeedback("Clipboard is empty. Tap 'Scan QR from PC' or click 'Copy Pairing Code' in Desktop POS Settings.", isError = true)
             return
         }
         if (!applyPairingString(clipText)) {

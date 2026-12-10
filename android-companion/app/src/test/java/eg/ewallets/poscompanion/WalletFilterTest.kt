@@ -77,4 +77,13 @@ class WalletFilterTest {
         assertTrue(preview.contains("012****6998"))
         assertFalse(preview.contains("01220146998"))
     }
+
+    @Test
+    fun parsesUrlEncodedPairingCodeWithSpecialCharacters() {
+        val encoded = "ewpos://pair?url=http%3A%2F%2F192.168.1.5%3A5000%2Fvfcash&key=Ab-_12%2B3"
+        val parsed = WalletFilter.parsePairingCode(encoded)
+        assertNotNull(parsed)
+        assertEquals("http://192.168.1.5:5000/vfcash", parsed?.serverUrl)
+        assertEquals("Ab-_12+3", parsed?.apiKey)
+    }
 }

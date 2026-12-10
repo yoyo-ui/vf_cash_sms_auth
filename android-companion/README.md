@@ -14,11 +14,11 @@ Purpose-built native Kotlin Android companion app (`minSdk 24` — Android 7.0 t
 4. **Private-LAN Cleartext Guard:**
    - Allows `http://` **only** to private RFC-1918 LAN IPs (`192.168.x.x`, `10.x.x.x`, `172.16–31.x.x`). Public internet hosts require `https://` so your API key can never travel in cleartext across the internet.
 
-## 30-Second Pairing With Desktop POS
+## 5-Second QR Pairing With Desktop POS
 1. On your Windows PC, open **E-Wallets Unified POS** -> **Settings & Controls**:
-   - Select **Android Companion App (Local Wi-Fi Bridge)**.
-   - Click **`📱 Copy Pairing Code`** (copies `ewpos://pair?url=http://<PC_LAN_IP>:5000/vfcash&key=<KEY>`), then click **`Save All Settings`** and **`▶ Start System`**.
-2. Send that pairing string to your phone (or open it directly—`ewpos://pair` opens the app automatically!) and tap **`Paste Pairing Code`**.
+   - Select **Android Companion App (Local Wi-Fi Bridge)**, click **`Save All Settings`**, and start the system (**`▶ Start System`**).
+   - Click **`📱 Pair Phone (QR)`** (or **`📱 Pair Phone`** on the Dashboard) to display the QR code.
+2. On your Android phone, open **E-Wallets POS Companion** and tap **`Scan QR from PC`** (or point your phone's native camera at the QR code — `ewpos://pair` opens the app automatically; **`Paste Code`** is also available as a fallback).
 3. Grant **SMS Access**, tap **`Allow Background`** (disables Android battery killing), and switch **Enable Live SMS Forwarding Bridge** ON.
 
 ## Build the `.apk`

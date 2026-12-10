@@ -17,6 +17,18 @@ A cashier POS desktop app that reads incoming "payment received" SMS messages fr
   - **Receipt Designer:** Live thermal paper preview (`58mm` / `80mm`), customizable store header/subtitle/banners/footer, optional sender phone masking, customer name toggle, deferred printing on `REVIEW`, or a full free-form custom template (`{wallet}`, `{amount}`, `{sender}`, `{sender_name}`, `{txn_id}`, `{date}`, `{time}`, `{divider}`).
   - **Settings & Controls:** One-click COM port scanner, baud/poll tuning, auto-detected LAN webhook URL + show/hide/copy API key, per-wallet enable toggles, min/max amount bounds, balance tolerance, and baseline reset after ATM cash-outs.
 
+## Pair Your Phone in 5 Seconds (QR)
+1. On your Windows PC, open **E-Wallets Unified POS** → **Settings & Controls**, select **Android Companion App (Local Wi-Fi Bridge)**, and click **Save All Settings** then **Start System (F5)**.
+2. Click **`📱 Pair Phone (QR)`** (also available directly on the **Dashboard**).
+3. On your Android phone, open **E-Wallets POS Companion** and tap **`Scan QR from PC`** (or point your phone's camera at the QR code). Keep the phone on the same Wi-Fi network.
+
+## Supported Vodafone Cash SMS Types
+Hardened against 1,500+ real Vodafone Cash carrier messages:
+- **Incoming Customer Payments (`incoming`):** Arabic (`تم استلام مبلغ ...`) and English (`Received EGP... from 0020... Ref: ... Available Balance: ...`) P2P receipts, plus optional InstaPay/Fawry/ATM deposits.
+- **Non-Sale Credits & Debits (`credit` / `debit`):** Outgoing transfers (`تم تحويل` / `transferred to`), bill/Fawry payments (`تم دفع`), ATM withdrawals (`تم سحب`), mobile recharges (`تم شحن` / `recharged`), refunds (`تم استرجاع`), and cashback/cash-in deposits (`تم إيداع`). Never logged as customer sales — optionally used by **Ledger Baseline Sync** to keep the tracked wallet balance accurate only when the balance chain matches (preserving anti-spoof continuity checks).
+- **Balance-Inquiry Replies (`balance`):** Official Arabic/English balance replies used to auto-confirm pending `REVIEW` sales.
+- **Ignored (`otp` / `info`):** OTPs/ATM PINs (`الرقم السري`, `OTP`), confirmation prompts (`لتأكيد`), failed/insufficient-balance notices, bill reminders, and promos.
+
 ## Run from Source
 ```bat
 py -3.8 -m pip install -r requirements.txt
@@ -34,4 +46,4 @@ py -3.8 -m pytest -q
 - **Locally:** Run `build_exe.bat`.
 
 ## Files That Must Never Be Committed
-`credentials.json`, `vfcash_config.json`, `security_db.json`, `seen_txns.sqlite*`, `*.csv`, `*.log` (protected in `.gitignore`).
+`credentials.json`, `vfcash_config.json`, `security_db.json`, `seen_txns.sqlite*`, `*.csv`, `*.log`, `sms-*.xml` (protected in `.gitignore`).

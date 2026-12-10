@@ -15,6 +15,7 @@ import tkinter as tk
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox, ttk
+from urllib.parse import quote as url_quote
 
 import gspread
 import serial
@@ -106,6 +107,7 @@ _DIGIT_TRANSLATION = str.maketrans({
     "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
     "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
     "٫": ".", "٬": ",", "،": ",", "؛": ";", "：": ":",
+    "\u200e": "", "\u200f": "", "\u061c": "", "\ufeff": "",
 })
 
 # Balance-inquiry replies ("Your current Vodafone Cash balance is 77.04 LE ...")
@@ -179,21 +181,96 @@ def sanitize_csv_cell(value):
     return s
 
 
+_LEADING_EN_DATE_RE = re.compile(
+    r"^[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}:\d{2}\s+[AP]M:\s*"
+)
+_TXN_ID_RE = re.compile(
+    r"(?:رقم\s*العملية|رقم\s*المرجع|عملية\s*رقم|عملية|Transaction\s*ID|Transaction|Txn\s*ID|Txn|Trx\s*ID|Op(?:eration)?\s*ID|Ref(?:erence)?)"
+    r"[^\d\r\n]{0,15}(\d{6,20})",
+    re.IGNORECASE,
+)
+
+
+def classify_wallet_sms(sms_text):
+    """Classifies a wallet SMS into one of: 'otp', 'info', 'credit', 'debit', 'incoming', 'balance'.
+    Uses only the normalized leading head of the message so marketing/promo tails never misclassify."""
+    clean = normalize_sms_text(sms_text).strip()
+    if not clean:
+        return "info"
+    clean = _LEADING_EN_DATE_RE.sub("", clean).strip()
+    head = clean[:90]
+
+    # 1. OTP / PIN / ATM secret codes — never process as financial events
+    if re.search(r"(?:الرقم\s*السري|\bOTP\b|كلمة\s*السر|verification\s*code)", head, re.IGNORECASE):
+        return "otp"
+
+    # 2. Failed transactions, insufficient balance, confirmation prompts
+    if re.search(
+        r"(?:Transaction\s+failed|لا\s*يمكن|insufficient|لعدم\s*وجود\s*رصيد|^لتأكيد|^To\s+confirm)",
+        head,
+        re.IGNORECASE,
+    ):
+        return "info"
+
+    # 3. Non-sale credits: refunds, wallet cash-in deposits without a customer sender phone, cashback credits
+    if re.search(r"(?:استرجاع|استرداد|refund)", head, re.IGNORECASE):
+        return "credit"
+    if re.search(r"[إا]يداع\s+مبلغ\s+[\d.]+\s*جني[هة]\s+من\s+محفظة", head, re.IGNORECASE):
+        return "credit"
+    if re.search(r"^تم\s*[إا]يداع", head):
+        has_sender_phone = bool(
+            re.search(r"(?:من\s+رقم|من)\s*[:=]?\s*(?:\+?20|0020)?0?1[0125]\d{8}(?!\d)", clean)
+        )
+        has_deposit_channel = bool(
+            re.search(r"(?:instapay|انستاباي|إنستاباي|fawry|فوري|\bATM\b|ماكينة|صراف)", head, re.IGNORECASE)
+        )
+        if not has_sender_phone and not has_deposit_channel:
+            return "credit"
+
+    # 4. Outgoing debits: payments, transfers out, ATM withdrawals, recharges, bill payments
+    if re.search(
+        r"(?:تم\s*دفع|تم\s*تحويل|تم\s*سحب|تم\s*شحن|transferred\s+to|recharged|has\s+been\s+paid)",
+        head,
+        re.IGNORECASE,
+    ):
+        return "debit"
+
+    # 5. Incoming customer payments
+    if re.search(
+        r"(?:تم\s*استلام|استلمت|\breceived\b|credited|deposited|added|Amount|^تم\s*[إا]يداع)",
+        head,
+        re.IGNORECASE,
+    ):
+        return "incoming"
+
+    # 6. Pure balance-inquiry replies
+    if re.search(
+        r"(?:balance\s+is|رصيد\s*محفظتك\s*الحالي|رصيدك\s*الحالي|رصيد\s*حسابك|Available\s+Balance)",
+        head,
+        re.IGNORECASE,
+    ):
+        return "balance"
+
+    return "info"
+
+
 def parse_payment_sms(sms_text, allow_non_phone_deposits=True):
     """Parses Egyptian e-wallet incoming payment SMS (Vodafone Cash, Orange Cash, Etisalat Cash, WE Pay).
     Returns dict with keys: amount_str, balance_str, has_balance, sender_phone, sender_name, raw_txn, or None."""
     clean = normalize_sms_text(sms_text)
     if not clean:
         return None
+    if classify_wallet_sms(sms_text) != "incoming":
+        return None
 
-    # 1. Amount: supports Arabic ('مبلغ 500.00 جنيه', 'بمبلغ 110') and English ('Amount 100', 'received 500.00 EGP')
+    # 1. Amount: supports Arabic ('مبلغ 500.00 جنيه', 'بمبلغ 110') and English ('Amount 100', 'Received EGP200')
     amount_match = re.search(
-        r"(?:مبلغ|بمبلغ|Amount|received|added|deposited)\s*[:=]?\s*([\d\.]+)",
+        r"(?:مبلغ|بمبلغ|Amount|received|added|deposited)\s*[:=]?\s*(?:EGP|LE|L\.E\.?)?\s*([\d\.]+)",
         clean,
         re.IGNORECASE,
     )
 
-    # 2. Balance: supports 'رصيدك الحالي: 594.04 جنيه', 'رصيد محفظتك 1200', 'Balance 1100'
+    # 2. Balance: supports 'رصيدك الحالي: 594.04 جنيه', 'رصيد محفظتك 1200', 'Available Balance: 227.10'
     balance_match = re.search(
         r"(?:رصيدك(?:\s*الحالي)?|رصيد\s*محفظتك(?:\s*الحالي)?|رصيد|Balance)\s*[:=]?\s*[^\d\r\n]{0,25}([\d\.]+)",
         clean,
@@ -220,12 +297,12 @@ def parse_payment_sms(sms_text, allow_non_phone_deposits=True):
         sender_phone = digits if digits.startswith("0") else ("0" + digits)
     else:
         generic_phone = re.search(
-            r"(?:من\s+رقم|رقم|من|from)[^\d\r\n]{0,16}([0-9]{11})(?!\d)",
+            r"(?:(?:من\s+رقم|من|from)[^\d\r\n]{0,16}([0-9]{10,14})|رقم(?!\s*(?:العملية|المرجع))[^\d\r\n]{0,16}([0-9]{11}))(?!\d)",
             without_own_wallet,
             re.IGNORECASE,
         )
         if generic_phone:
-            sender_phone = generic_phone.group(1)
+            sender_phone = generic_phone.group(1) or generic_phone.group(2)
         elif allow_non_phone_deposits:
             if re.search(r"(?:instapay|انستاباي|إنستاباي)", without_own_wallet, re.IGNORECASE):
                 sender_phone = "INSTAPAY"
@@ -245,25 +322,117 @@ def parse_payment_sms(sms_text, allow_non_phone_deposits=True):
     if name_match:
         sender_name = re.sub(r"\s+", " ", name_match.group(1)).strip(" .;:-")
 
-    # 5. Transaction / Operation ID ('رقم العملية: 026608897651', 'Txn 111111111', 'Transaction ID: ...')
-    trans_match = re.search(
-        r"(?:رقم\s*العملية|رقم\s*المرجع|عملية\s*رقم|عملية|Transaction\s*ID|Transaction|Txn\s*ID|Txn|Trx\s*ID|Op(?:eration)?\s*ID|Ref(?:erence)?)"
-        r"[^\d\r\n]{0,15}(\d{6,20})",
-        clean,
-        re.IGNORECASE,
-    )
+    # 5. Transaction / Operation ID ('رقم العملية: 026608897651', 'Txn 111111111', 'Ref: 009949743282')
+    trans_match = _TXN_ID_RE.search(clean)
 
     if not (amount_match and sender_phone and trans_match):
         return None
 
+    amount_str = amount_match.group(1).rstrip(".")
+    balance_str = balance_match.group(1).rstrip(".") if balance_match else None
+    if not amount_str:
+        return None
+
     return {
-        "amount_str": amount_match.group(1),
-        "balance_str": balance_match.group(1) if balance_match else None,
-        "has_balance": balance_match is not None,
+        "amount_str": amount_str,
+        "balance_str": balance_str if balance_str else None,
+        "has_balance": bool(balance_str),
         "sender_phone": sender_phone,
         "sender_name": sender_name,
         "raw_txn": trans_match.group(1),
     }
+
+
+def parse_wallet_ledger_sms(sms_text):
+    """Parses non-sale wallet credit/debit SMS (transfers out, withdrawals, recharges, refunds, cash-in)
+    so the POS can keep its tracked balance baseline in sync when the balance chain matches."""
+    kind = classify_wallet_sms(sms_text)
+    if kind not in ("credit", "debit"):
+        return None
+
+    clean = normalize_sms_text(sms_text).strip()
+    clean = _LEADING_EN_DATE_RE.sub("", clean).strip()
+    head = clean[:140]
+
+    amount_str = None
+    fee = 0.0
+
+    # Mobile recharge in Arabic reports the actual wallet deduction (incl. tax) via 'وخصم X'
+    deduct_m = re.search(r"وخصم\s*([\d\.]+)", clean)
+    if deduct_m:
+        amount_str = deduct_m.group(1).rstrip(".")
+    else:
+        for pat in (
+            r"(?:مبلغ|amount(?:\s+of)?)\s*[:=]?\s*(?:EGP|LE|L\.E\.?)?\s*([\d\.]+)",
+            r"(?:EGP|LE|L\.E\.?)\s*([\d\.]+)",
+            r"([\d\.]+)\s*(?:جنيه|جنية|ج(?=\s|[.,;]|$)|L\.?\s*E\.?\b|EGP)",
+        ):
+            m = re.search(pat, head, re.IGNORECASE)
+            if m:
+                amount_str = m.group(1).rstrip(".")
+                break
+        fee_m = re.search(
+            r"(?:fee\s+is|مصاريف\s+الخدمة|رسوم\s+الخدمة)\s*[:=]?\s*(?:EGP|LE|L\.E\.?)?\s*([\d\.]+)",
+            clean,
+            re.IGNORECASE,
+        )
+        if fee_m:
+            try:
+                fee = float(fee_m.group(1).rstrip("."))
+            except ValueError:
+                fee = 0.0
+
+    if not amount_str:
+        return None
+    try:
+        amount = float(amount_str)
+    except ValueError:
+        return None
+    if amount <= 0:
+        return None
+
+    bal_m = re.search(
+        r"(?:balance\s+is|Available\s+Balance|رصيد\s*محفظتك\s*الحالي|رصيد\s*حسابك(?:\s*ف[ىي]\s*فودافون\s*كاش)?\s*الحالي|رصيدك\s*الحالي)"
+        r"\s*[:=]?\s*(?:EGP|LE|L\.E\.?)?\s*([\d\.]+)",
+        clean,
+        re.IGNORECASE,
+    )
+    balance = None
+    if bal_m:
+        try:
+            balance = float(bal_m.group(1).rstrip("."))
+        except ValueError:
+            balance = None
+
+    txn_m = _TXN_ID_RE.search(clean)
+    raw_txn = txn_m.group(1) if txn_m else None
+
+    return {
+        "kind": kind,
+        "amount": amount,
+        "fee": fee,
+        "balance": balance,
+        "raw_txn": raw_txn,
+    }
+
+
+def build_qr_matrix(data):
+    """Returns a 2D list of booleans representing a QR code for `data`, or None if qrcode is unavailable."""
+    try:
+        import qrcode
+    except Exception:
+        return None
+    try:
+        qr = qrcode.QRCode(
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=1,
+            border=4,
+        )
+        qr.add_data(str(data))
+        qr.make(fit=True)
+        return qr.get_matrix()
+    except Exception:
+        return None
 
 
 def secure_file(filepath):
@@ -548,6 +717,7 @@ class EWalletsPOSApp:
             "enabled_wallets": list(CANONICAL_WALLETS),
             "extra_senders": "",
             "allow_non_phone_deposits": True,
+            "track_ledger_balance": True,
             "require_balance": True,
             "balance_tolerance": "0.10",
             "min_amount": "0.01",
@@ -818,6 +988,7 @@ class EWalletsPOSApp:
         search_entry.bind("<KeyRelease>", self.apply_filter)
         ttk.Button(filter_card, text="Clear", command=self._clear_filters).pack(side="left", padx=(0, 8))
 
+        ttk.Button(filter_card, text="📱 Pair Phone", command=self.show_pairing_qr).pack(side="right", padx=(6, 0))
         self.verify_label = ttk.Label(filter_card, text="", style="Muted.TLabel")
         self.verify_label.pack(side="right", padx=6)
 
@@ -1582,7 +1753,8 @@ class EWalletsPOSApp:
         self.webhook_url_label = tk.Label(wifi_row, text="", font=("Consolas", 9), bg="#EFF6FF", fg=THEME["primary"], padx=8, pady=3)
         self.webhook_url_label.pack(side="left", padx=(0, 8))
         ttk.Button(wifi_row, text="Copy URL", command=self.copy_webhook_url).pack(side="left", padx=(0, 6))
-        ttk.Button(wifi_row, text="📱 Copy Pairing Code", style="Primary.TButton", command=self.copy_android_pairing_code).pack(side="left")
+        ttk.Button(wifi_row, text="📱 Pair Phone (QR)", style="Primary.TButton", command=self.show_pairing_qr).pack(side="left", padx=(0, 6))
+        ttk.Button(wifi_row, text="Copy Pairing Code", command=self.copy_android_pairing_code).pack(side="left")
 
         tk.Label(conn_frame, text="Webhook Key:", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=6, column=0, sticky="w", pady=4)
         key_frame = tk.Frame(conn_frame, bg=THEME["bg_card"])
@@ -1692,8 +1864,15 @@ class EWalletsPOSApp:
         self.arm_duration_entry.insert(0, str(self.settings.get("arm_duration_sec", "180")))
         self.arm_duration_entry.pack(side="left", padx=6)
 
+        self.track_ledger_var = tk.BooleanVar(value=bool(self.settings.get("track_ledger_balance", True)))
+        ttk.Checkbutton(
+            sec_fraud,
+            text="Follow transfers, withdrawals, top-ups and refunds to keep the balance baseline in sync (only when the balance chain matches)",
+            variable=self.track_ledger_var,
+        ).grid(row=8, column=0, columnspan=4, sticky="w", pady=3)
+
         base_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
-        base_row.grid(row=8, column=0, columnspan=4, sticky="w", pady=(8, 2))
+        base_row.grid(row=9, column=0, columnspan=4, sticky="w", pady=(8, 2))
         ttk.Button(base_row, text="↺ Reset Tracked Wallet Baselines", command=self.reset_wallet_baselines).pack(side="left")
         tk.Label(
             base_row,
@@ -1797,7 +1976,106 @@ class EWalletsPOSApp:
         port = port or "5000"
         key = self.api_key_entry.get().strip() if hasattr(self, "api_key_entry") else str(self.settings.get("api_key", ""))
         url = f"http://{detect_lan_ip()}:{port}/vfcash"
-        return f"ewpos://pair?url={url}&key={key}"
+        return f"ewpos://pair?url={url_quote(url, safe='')}&key={url_quote(key, safe='')}"
+
+    def show_pairing_qr(self):
+        uri = self.build_pairing_uri()
+        matrix = build_qr_matrix(uri)
+        if not matrix:
+            self.copy_android_pairing_code()
+            messagebox.showwarning(
+                "QR Library Unavailable",
+                "QR code generator (qrcode) is not installed in this Python environment.\n\n"
+                "The pairing code has been copied to your clipboard instead — send it to your phone and tap 'Paste Code' in the Companion App.",
+            )
+            return
+
+        ip = detect_lan_ip()
+        port = self.port_entry.get().strip() if hasattr(self, "port_entry") else str(self.settings.get("flask_port", "5000"))
+        port = port or "5000"
+        url_display = f"http://{ip}:{port}/vfcash"
+
+        win = tk.Toplevel(self.root)
+        win.title("Pair Android Phone")
+        win.configure(bg=THEME["bg_card"])
+        win.resizable(False, False)
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+
+        body = tk.Frame(win, bg=THEME["bg_card"], padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(
+            body,
+            text="Scan QR Code with Android Companion",
+            font=("Segoe UI", 13, "bold"),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_primary"],
+        ).pack(pady=(0, 10))
+
+        n = len(matrix)
+        scale = max(4, 360 // max(n, 1))
+        size = n * scale
+        canvas = tk.Canvas(body, width=size, height=size, bg="#FFFFFF", highlightthickness=1, highlightbackground=THEME["border"])
+        canvas.pack(pady=(0, 12))
+        for r_idx, row in enumerate(matrix):
+            y0 = r_idx * scale
+            y1 = y0 + scale
+            for c_idx, cell in enumerate(row):
+                if cell:
+                    x0 = c_idx * scale
+                    canvas.create_rectangle(x0, y0, x0 + scale, y1, fill="#000000", outline="")
+
+        tk.Label(
+            body,
+            text=(
+                "1. Open E-Wallets Companion on the phone\n"
+                "2. Tap 'Scan QR from PC' (or point the phone camera at the code)\n"
+                "3. Keep the phone on the same Wi-Fi"
+            ),
+            font=("Segoe UI", 10),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_primary"],
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+
+        tk.Label(
+            body,
+            text=f"Endpoint: {url_display}",
+            font=("Consolas", 9, "bold"),
+            bg="#EFF6FF",
+            fg=THEME["primary"],
+            padx=8,
+            pady=4,
+        ).pack(fill="x", pady=(0, 6))
+
+        if ip.startswith("127."):
+            tk.Label(
+                body,
+                text="⚠ This PC is not on a Wi-Fi/LAN network (detected 127.x.x.x). Connect to your shop Wi-Fi first.",
+                font=("Segoe UI", 9, "bold"),
+                bg=THEME["danger_bg"],
+                fg=THEME["danger_fg"],
+                padx=8,
+                pady=4,
+                wraplength=360,
+                justify="left",
+            ).pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            body,
+            text="Note: Save settings first if you changed the port or key.",
+            font=("Segoe UI", 8),
+            bg=THEME["bg_card"],
+            fg=THEME["fg_secondary"],
+        ).pack(anchor="w", pady=(0, 10))
+
+        btn_row = tk.Frame(body, bg=THEME["bg_card"])
+        btn_row.pack(fill="x")
+        ttk.Button(btn_row, text="Copy Code Instead", command=self.copy_android_pairing_code).pack(side="left")
+        ttk.Button(btn_row, text="Close", style="Primary.TButton", command=win.destroy).pack(side="right")
 
     def copy_android_pairing_code(self):
         uri = self.build_pairing_uri()
@@ -1911,6 +2189,7 @@ class EWalletsPOSApp:
                 "enabled_wallets": enabled_wallets,
                 "extra_senders": self.extra_senders_entry.get().strip(),
                 "allow_non_phone_deposits": self.allow_deposits_var.get(),
+                "track_ledger_balance": self.track_ledger_var.get(),
                 "require_balance": self.require_balance_var.get(),
                 "balance_tolerance": self.tolerance_entry.get().strip() or "0.10",
                 "min_amount": self.min_amount_entry.get().strip(),
@@ -2360,6 +2639,52 @@ class EWalletsPOSApp:
         logger.info(f"Manual reprint triggered for txn: {txn_id}")
         self.print_receipt(wallet, amount, sender, txn_id, date, time_str, needs_review, is_reprint=True, sender_name=s_name)
 
+    def _handle_ledger_sms(self, wallet, text, kind):
+        """Updates tracked wallet balance baseline after verified non-sale credits/debits
+        (transfers out, withdrawals, recharges, refunds, cash-in) ONLY when the balance chain matches."""
+        if not self.settings.get("track_ledger_balance", True):
+            return
+        info = parse_wallet_ledger_sms(text)
+        if not info or info.get("balance") is None:
+            return
+        bal = info["balance"]
+        amount = info["amount"]
+        fee = info["fee"]
+        raw_txn = info.get("raw_txn")
+        tol = self._balance_tolerance()
+
+        with self.state_lock:
+            key = f"LEDGER_{wallet}_{raw_txn}" if raw_txn else None
+            if key and self._has_seen_txn_durable(key):
+                return
+            prev = self.security_db["balances"].get(wallet)
+            if prev is None:
+                logger.info(f"Ledger {kind} SMS from {wallet} ignored: no existing baseline to sync.")
+                return
+            if any(rec.get("wallet") == wallet for rec in self.security_db["pending_balances"].values()):
+                logger.info(f"Ledger {kind} SMS from {wallet} ignored: pending REVIEW exists, baseline unchanged.")
+                return
+
+            ok = False
+            if kind == "debit":
+                d = round(prev - bal, 2)
+                ok = (amount - tol) <= d <= (amount + fee + max(tol, 1.0))
+            elif kind == "credit":
+                ok = abs(round(bal - prev, 2) - amount) <= tol
+
+            if ok:
+                self.security_db["balances"][wallet] = bal
+                self.security_db["balance_seq"][wallet] = self.security_db["seq"]
+                if key:
+                    self._record_seen_txn_durable(key)
+                self.save_security_db()
+                logger.info(f"Baseline synced for {wallet} via {kind} SMS: {prev} -> {bal} (amt={amount}, fee={fee})")
+            else:
+                logger.warning(
+                    f"Ledger {kind} SMS from {wallet} inconsistent with tracked balance; baseline unchanged "
+                    f"(tracked={prev}, sms_bal={bal}, amt={amount}, fee={fee})."
+                )
+
     def process_sms(self, sender_id, sms_text):
         if not isinstance(sender_id, str) or not isinstance(sms_text, str):
             return
@@ -2368,10 +2693,18 @@ class EWalletsPOSApp:
             return
 
         decoded_sms = decode_ucs2_hex(sms_text)
-        norm_sms = normalize_sms_text(decoded_sms)
-
-        if not re.search(r"(استلام|استلمت|إيداع|ايداع|received|added|deposited)", norm_sms, re.IGNORECASE):
+        kind = classify_wallet_sms(decoded_sms)
+        if kind == "otp":
+            logger.info(f"Ignored OTP/PIN SMS from {canonical_wallet}")
+            return
+        if kind in ("credit", "debit"):
+            self._handle_ledger_sms(canonical_wallet, decoded_sms, kind)
+            return
+        if kind == "balance":
             self._handle_balance_sms(canonical_wallet, decoded_sms)
+            return
+        if kind != "incoming":
+            logger.info(f"Ignored informational SMS from {canonical_wallet}")
             return
 
         allow_deposits = bool(self.settings.get("allow_non_phone_deposits", True))

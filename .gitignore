@@ -9,6 +9,7 @@ vfcash_offline_backup.csv
 vfcash_offline_backup.csv.tmp
 pos_system.log*
 selftest_error.txt
+sms-*.xml
 
 # build & local env output
 .venv/

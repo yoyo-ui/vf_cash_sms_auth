@@ -5,6 +5,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from conftest import approve, balance_reply, payment, statuses
 
 
@@ -410,9 +412,12 @@ def test_webhook_bans_after_five_bad_keys(make_app):
 
 
 def test_android_companion_ping_and_pairing_uri(make_app):
+    from urllib.parse import parse_qs, urlsplit
     app = make_app()
     uri = app.build_pairing_uri()
-    assert uri.startswith("ewpos://pair?url=http://") and f"&key={'k' * 16}" in uri
+    qs = parse_qs(urlsplit(uri).query)
+    assert uri.startswith("ewpos://pair?url=")
+    assert qs["url"][0].startswith("http://") and qs["key"][0] == "k" * 16
 
     client = app.flask_app.test_client()
     app.is_running = False
@@ -519,6 +524,166 @@ def test_server_can_be_stopped_and_restarted(make_app):
                 threading.Thread(target=server.shutdown, daemon=True).start()
             t.join(5)
         assert not t.is_alive()
+
+
+# ---------------------------------------------------------------- real-corpus classification, ledger sync & QR pairing
+def test_english_received_egp_sms_parses_with_0020_prefix(pos):
+    sms = (
+        "Jan 17, 2025 2:06:12 PM: Received EGP200 from 00201000000001 "
+        "to Mobile Account Number 1234. Ref: 009949743282 Available Balance: 227.10"
+    )
+    assert pos.classify_wallet_sms(sms) == "incoming"
+    parsed = pos.parse_payment_sms(sms)
+    assert parsed is not None
+    assert parsed["amount_str"] == "200"
+    assert parsed["sender_phone"] == "01000000001"
+    assert parsed["raw_txn"] == "009949743282"
+    assert parsed["balance_str"] == "227.10"
+    assert parsed["has_balance"] is True
+
+
+@pytest.mark.parametrize("non_sale_sms", [
+    "تم دفع مبلغ 50جنية لMYFAWRY_BP. رصيد محفظتك الحالي 200.00 جنيه. رقم العملية 011122233344 تاريخ العملية 10-05-25 12:00",
+    "تم استرجاع العملية رقم 012242225047 واسترداد مبلغ 195.50 جنيه من MYFAWRY BP رصيد محفظتك الحالي: 252.69",
+    "تم تحويل 100 جنيه لرقم 01000000002 مصاريف الخدمة 1 جنيه رصيد حسابك فى فودافون كاش الحالي 899.00 جنيه رقم العملية 011122233345",
+    "100 L.E were successfully transferred to 01000000002 the transfer fee is 1 LE, your current Vodafone Cash balance is 899.00 LE",
+    "You have successfully recharged 20 LE to the balance of 01000000003; your current Vodafone Cash balance is 870.00 LE",
+    "تم شحن رصيد موبايلك ب 14ج بنجاح وخصم 20ج من محفظتك شاملة الضريبة; رصيد محفظتك الحالي 850.00 جنيه. رقم العملية 011122233346",
+    "تم سحب مبلغ 50.00 جنيه من محفظة فودافون كاش؛ رصيد حسابك الحالي 800.00 جنيه. تاريخ العملية 17-01-25 14:00؛ رقم العملية 011122233347",
+    "الرقم السري المتغير هو 482910 يرجي العلم أن الرقم السري صالح للاستخدام لمرة واحدة فقط لمدة ربع ساعة.",
+    "تم إيداع مبلغ 50.00 جنيه من محفظة فودافون كاش؛ رصيد حسابك الحالي 52.10 جنيه. تاريخ العملية 13-01-25 19:51؛ رقم العملية 009895517237",
+    "تم إيداع 1.0 جنيه. رصيدك الحالي 148.01 جنيه. تاريخ العملية 11-04-25 16:45. رقم العملية 011254201597.",
+])
+def test_parse_payment_sms_rejects_outgoing_refunds_otps_and_non_sale_credits(pos, non_sale_sms):
+    assert pos.parse_payment_sms(non_sale_sms) is None
+
+
+@pytest.mark.parametrize("sms,expected", [
+    ("تم استلام مبلغ 100 جنيه من رقم 01000000001 رصيدك الحالي 500 رقم العملية 011122233340", "incoming"),
+    ("Jan 17, 2025 2:06:12 PM: Received EGP200 from 00201000000001 to Mobile Account Number 1234. Ref: 009949743282 Available Balance: 227.10", "incoming"),
+    ("تم دفع مبلغ 50جنية لMYFAWRY_BP. رصيد محفظتك الحالي 200.00 جنيه. رقم العملية 011122233344", "debit"),
+    ("تم تحويل 100 جنيه لرقم 01000000002 مصاريف الخدمة 1 جنيه رصيد حسابك فى فودافون كاش الحالي 899.00", "debit"),
+    ("100 L.E were successfully transferred to 01000000002 the transfer fee is 1 LE, your current Vodafone Cash balance is 899.00 LE", "debit"),
+    ("You have successfully recharged 20 LE to the balance of 01000000003; your current Vodafone Cash balance is 870.00 LE", "debit"),
+    ("تم شحن رصيد موبايلك ب 14ج بنجاح وخصم 20ج من محفظتك شاملة الضريبة; رصيد محفظتك الحالي 850.00 جنيه.", "debit"),
+    ("تم سحب مبلغ 50.00 جنيه من محفظة فودافون كاش؛ رصيد حسابك الحالي 800.00 جنيه.", "debit"),
+    ("تم استرجاع العملية رقم 012242225047 واسترداد مبلغ 195.50 جنيه من MYFAWRY BP رصيد محفظتك الحالي: 252.69", "credit"),
+    ("تم إيداع مبلغ 50.00 جنيه من محفظة فودافون كاش؛ رصيد حسابك الحالي 52.10 جنيه. رقم العملية 009895517237", "credit"),
+    ("تم إيداع 1.0 جنيه. رصيدك الحالي 148.01 جنيه. تاريخ العملية 11-04-25 16:45. رقم العملية 011254201597.", "credit"),
+    ("الرقم السري المتغير هو 482910 يرجي العلم أن الرقم السري صالح للاستخدام لمرة واحدة فقط", "otp"),
+    ("OTP for your transaction is 123456 Please note that your OTP may be used once", "otp"),
+    ("Your current Vodafone Cash balance is 594.04 LE. Trx date: 07-12-26 16:36 Trx ID: 026608947776.", "balance"),
+    ("رصيد محفظتك الحالي 594.04 جنيه؛ تاريخ العملية 07-12-26 16:36 رقم العملية 026608947776", "balance"),
+    ("Transaction failed due to insufficient balance in your Vodafone Cash account; your current balance is 5.00 LE.", "info"),
+    ("لا يمكن إتمام العملية لعدم وجود رصيد كافي في حساب فودافون كاش؛ رصيد حسابك فى فودافون كاش الحالي 5.00 جنيه.", "info"),
+    ("لتأكيد دفع مبلغ 50 جنيه لـ MYFAWRY_BP اطلب *9*1#", "info"),
+])
+def test_classify_wallet_sms_table(pos, sms, expected):
+    assert pos.classify_wallet_sms(sms) == expected
+
+
+def test_parse_wallet_ledger_sms_variants(pos):
+    xfer = "تم تحويل 100 جنيه لرقم 01000000002 مصاريف الخدمة 1 جنيه رصيد حسابك فى فودافون كاش الحالي 899.00 جنيه رقم العملية 011122233345"
+    p_xfer = pos.parse_wallet_ledger_sms(xfer)
+    assert p_xfer is not None
+    assert p_xfer["kind"] == "debit"
+    assert p_xfer["amount"] == 100.0
+    assert p_xfer["fee"] == 1.0
+    assert p_xfer["balance"] == 899.0
+    assert p_xfer["raw_txn"] == "011122233345"
+
+    rech = "تم شحن رصيد موبايلك ب 14ج بنجاح وخصم 20ج من محفظتك شاملة الضريبة; رصيد محفظتك الحالي 850.00 جنيه. رقم العملية 011122233346"
+    p_rech = pos.parse_wallet_ledger_sms(rech)
+    assert p_rech is not None
+    assert p_rech["kind"] == "debit"
+    assert p_rech["amount"] == 20.0
+    assert p_rech["fee"] == 0.0
+    assert p_rech["balance"] == 850.0
+
+    refund = "تم استرجاع العملية رقم 012242225047 واسترداد مبلغ 195.50 جنيه من MYFAWRY BP رصيد محفظتك الحالي: 252.69"
+    p_ref = pos.parse_wallet_ledger_sms(refund)
+    assert p_ref is not None
+    assert p_ref["kind"] == "credit"
+    assert p_ref["amount"] == 195.5
+    assert p_ref["balance"] == 252.69
+
+
+def test_ledger_sync_updates_baseline_only_when_chain_matches(make_app):
+    app = make_app(track_ledger_balance=True)
+    # 1. No baseline yet -> ledger debit must NOT invent a baseline
+    debit_sms = "تم تحويل 100 جنيه لرقم 01000000002 مصاريف الخدمة 1 جنيه رصيد حسابك فى فودافون كاش الحالي 899.00 جنيه رقم العملية 019999000001"
+    app.process_sms("VF-CASH", debit_sms)
+    assert "VF-CASH" not in app.security_db["balances"]
+
+    # 2. Establish baseline = 1000.0 via valid incoming sale
+    app.security_db["balances"]["VF-CASH"] = 1000.0
+    app.security_db["balance_seq"]["VF-CASH"] = 1
+
+    # 3. Forged debit with wrong balance (500 instead of 899) leaves baseline untouched
+    forged_debit = "تم تحويل 100 جنيه لرقم 01000000002 مصاريف الخدمة 1 جنيه رصيد حسابك فى فودافون كاش الحالي 500.00 جنيه رقم العملية 019999000002"
+    app.process_sms("VF-CASH", forged_debit)
+    assert app.security_db["balances"]["VF-CASH"] == 1000.0
+
+    # 4. Valid debit (100 + fee 1 -> 899) syncs baseline to 899.0
+    app.process_sms("VF-CASH", debit_sms)
+    assert app.security_db["balances"]["VF-CASH"] == 899.0
+
+    # 5. Next incoming payment (+50 -> 949) is OK (not REVIEW)
+    next_sale = (
+        "تم استلام مبلغ 50.00 جنيه من رقم 01000000001 المسجل بإسم Test Customer "
+        "على رقم محفظتك 01000000099. رصيدك الحالي: 949.00 جنيه رقم العملية: 019999000003"
+    )
+    app.process_sms("VF-CASH", next_sale)
+    rows = [r for r in app.rows_by_iid.values() if r[3] == "VF-CASH_019999000003"]
+    assert len(rows) == 1
+    assert rows[0][6] == "OK"
+
+
+def test_build_qr_matrix_returns_square_bool_grid(pos):
+    pytest.importorskip("qrcode")
+    mat = pos.build_qr_matrix("ewpos://pair?url=http%3A%2F%2F192.168.1.5%3A5000%2Fvfcash&key=abc%2B123")
+    assert mat is not None and len(mat) >= 21
+    assert all(len(row) == len(mat) for row in mat)
+    assert all(isinstance(cell, bool) for row in mat for cell in row)
+
+
+def test_pairing_uri_round_trips_special_characters(make_app):
+    from urllib.parse import parse_qs, urlsplit
+    app = make_app(flask_port="5055", api_key="Ab-_12+3/=")
+    uri = app.build_pairing_uri()
+    assert uri.startswith("ewpos://pair?")
+    parsed = urlsplit(uri)
+    qs = parse_qs(parsed.query)
+    assert qs["url"][0].endswith(":5055/vfcash")
+    assert qs["key"][0] == "Ab-_12+3/="
+
+
+def test_local_real_sms_corpus_if_present(pos):
+    import re
+    import xml.etree.ElementTree as ET
+    root_dir = Path(__file__).resolve().parent.parent
+    xml_files = sorted(root_dir.glob("sms-*.xml"))
+    if not xml_files:
+        pytest.skip("No local sms-*.xml corpus present (CI)")
+
+    outgoing_head = re.compile(
+        r"^(?:تم\s*دفع|تم\s*تحويل|تم\s*سحب|تم\s*شحن|استرجاع|.*transferred\s+to|.*recharged)",
+        re.IGNORECASE,
+    )
+    incoming_head = re.compile(
+        r"^(?:تم\s*استلام\s*مبلغ|[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}:\d{2}\s+[AP]M:\s*Received\s+EGP)",
+        re.IGNORECASE,
+    )
+    for xf in xml_files:
+        tree = ET.parse(str(xf))
+        for sms in tree.getroot().iter("sms"):
+            body = sms.get("body", "")
+            norm_b = pos.normalize_sms_text(body).strip()
+            parsed = pos.parse_payment_sms(body)
+            if outgoing_head.search(norm_b[:90]):
+                assert parsed is None, f"Outgoing SMS falsely accepted: {norm_b[:80]}"
+            if incoming_head.search(norm_b) and pos._TXN_ID_RE.search(norm_b):
+                assert parsed is not None, f"Incoming P2P SMS rejected: {norm_b[:80]}"
 
 
 # ---------------------------------------------------------------- packaging & Python 3.8 grammar check
