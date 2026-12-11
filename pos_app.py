@@ -206,6 +206,83 @@ def decode_ucs2_hex(text):
     return text
 
 
+# ---------------------------------------------------------------- USB modem helpers (Nokia & other AT phones)
+MODEM_STORAGES = ("SM", "ME")          # SIM / phone memory: a phone that boots with none selected answers ERROR to AT+CMGL
+MODEM_PORT_HINTS = ("nokia", "modem", "gsm", "mobile", "phone", "handset")
+_AT_FINAL = re.compile(r"(?m)^(OK|ERROR|\+CM[ES] ERROR.*)\s*$")
+
+
+def _list_serial_ports():
+    from serial.tools import list_ports
+    return list(list_ports.comports())
+
+
+def at_exchange(ser, cmd, stop_event=None, timeout=3.0):
+    """Send one AT command and wait for the modem's final OK / ERROR. Returns (ok, reply_text)."""
+    ser.write(cmd.encode("ascii") + b"\r")
+    reply = ""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if stop_event is not None:
+            if stop_event.wait(0.1):
+                break
+        else:
+            time.sleep(0.1)
+        chunk = ser.read_all()
+        reply += chunk.decode("utf-8", errors="ignore") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+        if _AT_FINAL.search(reply):
+            break
+    final = _AT_FINAL.search(reply)
+    return bool(final and final.group(1) == "OK"), reply
+
+
+def select_modem_storages(ser, stop_event=None):
+    """Put the modem in text mode and find which AT+CPMS storage commands it accepts.
+    Returns the list of accepted commands (may be empty: then the modem is polled as-is)."""
+    at_exchange(ser, "AT+CMGF=1", stop_event)
+    accepted = []
+    for storage in MODEM_STORAGES:
+        for cmd in (f'AT+CPMS="{storage}"', f'AT+CPMS="{storage}","{storage}","{storage}"'):
+            ok, _ = at_exchange(ser, cmd, stop_event)
+            if ok:
+                accepted.append(cmd)
+                break
+    return accepted
+
+
+def find_modem_port(baud, preferred="", probe_timeout=1.5):
+    """Return the COM port that answers 'AT' with OK, or None.
+    Ports whose Windows name looks like a modem/phone (e.g. 'Nokia ... USB Modem') are tried alone first;
+    other ports (printers, scanners...) are only poked when no port looks like a modem."""
+    try:
+        infos = _list_serial_ports()
+    except Exception:
+        return None
+
+    def looks_like_modem(info):
+        text = f"{getattr(info, 'description', '')} {getattr(info, 'hwid', '')}".lower()
+        return any(h in text for h in MODEM_PORT_HINTS)
+
+    modem_like = [i for i in infos if looks_like_modem(i)]
+    candidates = modem_like or infos
+    for info in sorted(candidates, key=lambda i: i.device != preferred):
+        ser = None
+        try:
+            ser = serial.Serial(info.device, baud, timeout=1)
+            ok, _ = at_exchange(ser, "AT", None, probe_timeout)
+            if ok:
+                return info.device
+        except Exception:
+            pass
+        finally:
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+    return None
+
+
 def sanitize_csv_cell(value):
     """Prevents spreadsheet formula injection (=, +, -, @) while preserving numeric values and leading-zero phones."""
     s = str(value if value is not None else "")
@@ -1328,7 +1405,7 @@ class EWalletsPOSApp:
     def default_settings_dict(api_key=None):
         return {
             "mode": "serial",
-            "com_port": "COM3",
+            "com_port": "AUTO",
             "serial_baud": "9600",
             "serial_poll_sec": "3",
             "delete_sim_sms": True,
@@ -2359,8 +2436,8 @@ class EWalletsPOSApp:
         tk.Label(conn_frame, text="COM Port:", bg=THEME["bg_card"], font=("Segoe UI", 10, "bold")).grid(row=2, column=0, sticky="w", pady=4)
         serial_row = tk.Frame(conn_frame, bg=THEME["bg_card"])
         serial_row.grid(row=2, column=1, columnspan=3, sticky="w", pady=4)
-        self.com_entry = ttk.Combobox(serial_row, width=14, values=["COM1", "COM2", "COM3", "COM4", "COM5", "COM6"])
-        self.com_entry.set(self.settings.get("com_port", "COM3"))
+        self.com_entry = ttk.Combobox(serial_row, width=14, values=["AUTO", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6"])
+        self.com_entry.set(self.settings.get("com_port", "AUTO"))
         self.com_entry.pack(side="left", padx=(0, 8))
         ttk.Button(serial_row, text="🔄 Scan Ports", command=self.scan_com_ports).pack(side="left", padx=(0, 16))
 
@@ -2972,12 +3049,12 @@ class EWalletsPOSApp:
         except Exception:
             ports = []
         if ports:
-            self.com_entry["values"] = ports
-            self.com_entry.set(ports[0])
+            self.com_entry["values"] = ["AUTO"] + ports
+            self.com_entry.set("AUTO")
             if hasattr(self, "settings_feedback_lbl"):
-                self.settings_feedback_lbl.config(text=f"Detected COM ports: {', '.join(ports)}", fg=THEME["success_fg"])
+                self.settings_feedback_lbl.config(text=f"Detected COM ports: {', '.join(ports)}. AUTO picks the one that answers AT.", fg=THEME["success_fg"])
         else:
-            self.com_entry["values"] = ["COM1", "COM2", "COM3", "COM4", "COM5", "COM6"]
+            self.com_entry["values"] = ["AUTO", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6"]
             if hasattr(self, "settings_feedback_lbl"):
                 self.settings_feedback_lbl.config(text="No active USB serial ports detected; showing COM1..COM6.", fg=THEME["warning_fg"])
 
@@ -3065,7 +3142,7 @@ class EWalletsPOSApp:
             updated = dict(self.settings)
             updated.update({
                 "mode": self.mode_var.get(),
-                "com_port": self.com_entry.get().strip().upper() or "COM3",
+                "com_port": self.com_entry.get().strip().upper() or "AUTO",
                 "serial_baud": self.baud_var.get().strip() or "9600",
                 "serial_poll_sec": self.poll_entry.get().strip() or "3",
                 "delete_sim_sms": self.delete_sim_var.get(),
@@ -4004,12 +4081,27 @@ class EWalletsPOSApp:
         while self.is_running and not stop_event.is_set():
             ser = None
             try:
-                ser = serial.Serial(self.settings["com_port"], baud, timeout=2)
-                ser.write(b"AT+CMGF=1\r")
-                logger.info("Serial connection established.")
+                port = str(self.settings["com_port"]).strip()
+                if port.upper() in ("", "AUTO"):
+                    port = find_modem_port(baud)
+                    if not port:
+                        raise RuntimeError("AUTO: no COM port answered AT with OK - is the phone plugged in and in modem mode?")
+                    logger.info(f"AUTO detected the modem on {port}.")
+                ser = serial.Serial(port, baud, timeout=2)
+                try:
+                    ser.read_all()
+                except Exception:
+                    pass
+                storage_cmds = select_modem_storages(ser, stop_event)
+                logger.info(f"Serial connection established. Message storages: {storage_cmds or 'modem default'}")
                 retry_delay = 5
+                poll_no = 0
 
                 while self.is_running and not stop_event.is_set():
+                    if storage_cmds:
+                        # one storage per poll, alternating SIM / phone memory
+                        at_exchange(ser, storage_cmds[poll_no % len(storage_cmds)], stop_event, 1.5)
+                        poll_no += 1
                     ser.write(b'AT+CMGL="REC UNREAD"\r')
                     if stop_event.wait(2):
                         break

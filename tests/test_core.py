@@ -442,9 +442,11 @@ def test_serial_reads_every_message_and_reconnects(make_app, pos):
             if opened[0] == 1:
                 raise OSError("no device")          # the first open fails -> must retry, not die
             self.closed = False
-        def write(self, b): pass
+        def write(self, b): self.last = b
         def close(self): self.closed = True
         def read_all(self):
+            if not getattr(self, "last", b"").startswith(b"AT+CMGL"):
+                return b"OK\r\n"
             return (b'+CMGL: 1,"REC UNREAD","VF-CASH",,"x"\nA 1\n'
                     b'+CMGL: 2,"REC UNREAD","VF-CASH",,"x"\nB 2\n'
                     b'+CMGL: 3,"REC UNREAD","VF-CASH",,"x"\nC 3\n')       # no OK: reply cut off
@@ -472,11 +474,15 @@ def test_serial_decodes_ucs2_hex_arabic_and_deletes_sim_slots_on_ok(make_app, po
     class Ucs2Modem:
         def __init__(self, *a, **k):
             self.calls = 0
+            self.last = b""
         def write(self, b):
             written_cmds.append(b)
+            self.last = b
         def close(self):
             pass
         def read_all(self):
+            if not self.last.startswith(b"AT+CMGL"):
+                return b"OK\r\n"
             self.calls += 1
             if self.calls == 1:
                 return f'+CMGL: 7,"REC UNREAD","{ucs2_sender}",,"26/11/26,23:05:00+08"\r\n{ucs2_body}\r\nOK\r\n'.encode("ascii")
@@ -499,6 +505,129 @@ def test_serial_decodes_ucs2_hex_arabic_and_deletes_sim_slots_on_ok(make_app, po
     assert b"AT+CMGD=7\r" in written_cmds
     # Ensure plain decimal transaction IDs are never misdecoded as UCS-2 hex
     assert pos.decode_ucs2_hex("026608897651") == "026608897651"
+
+
+# ---------------------------------------------------------------- Nokia-style modems: CPMS storage + COM auto-detect
+class FastEvent(threading.Event):
+    def wait(self, timeout=None):
+        return super().wait(min(timeout or 0, 0.04))
+
+
+def _run_listener(app, seconds=0.6):
+    stop = FastEvent()
+    t = threading.Thread(target=app.start_serial_listener, args=(stop,))
+    t.start()
+    time.sleep(seconds)
+    stop.set()
+    t.join(3)
+    assert not t.is_alive()
+
+
+def _nokia_modem_class(log, answers_on, port_log=None):
+    """A modem that answers ERROR to AT+CMGL until the right message storage was selected
+    (like a Nokia that has no storage selected after power-up)."""
+    body = VF_REAL_SMS_3.replace("\n", " ")
+    msg = ('+CMGL: 4,"REC UNREAD","VF-CASH",,"26/12/11,12:00:00+08"\r\n' + body + "\r\nOK\r\n").encode("utf-8")
+
+    class NokiaModem:
+        def __init__(self, port="COM9", *a, **k):
+            self.port, self.out, self.storage, self.sent = port, b"", None, False
+            if port_log is not None:
+                port_log.append(port)
+        def write(self, b):
+            cmd = b.decode("ascii").strip()
+            log.append(cmd)
+            if self.port not in answers_on:
+                return                                  # a port that is not the phone: silence
+            if cmd.startswith("AT+CPMS="):
+                if cmd.startswith('AT+CPMS="ME"'):
+                    self.storage = "ME"
+                    self.out += b"\r\n+CPMS: 1,100,0,100,0,100\r\n\r\nOK\r\n"
+                else:
+                    self.out += b"\r\nERROR\r\n"
+            elif cmd.startswith("AT+CMGL"):
+                if self.storage != "ME":
+                    self.out += b"\r\nERROR\r\n"
+                elif not self.sent:
+                    self.sent = True
+                    self.out += msg
+                else:
+                    self.out += b"\r\nOK\r\n"
+            else:
+                self.out += b"\r\nOK\r\n"
+        def read_all(self):
+            o, self.out = self.out, b""
+            return o
+        def close(self): pass
+    return NokiaModem
+
+
+def test_serial_selects_message_storage_so_cmgl_does_not_error(make_app, pos):
+    app = make_app()
+    log = []
+    pos.serial.Serial = _nokia_modem_class(log, {"COM9"})
+    _run_listener(app)
+    assert "VF-CASH_026220926318" in {r[3] for r in app.rows_by_iid.values()}
+    first_cmgl = next(i for i, c in enumerate(log) if c.startswith("AT+CMGL"))
+    assert 'AT+CPMS="ME"' in log[:first_cmgl]                  # storage is chosen BEFORE the first list
+
+
+def test_serial_without_cpms_support_still_polls(make_app, pos):
+    """A modem that rejects every AT+CPMS must still be polled (old behaviour)."""
+    app = make_app()
+    log = []
+
+    class NoCpms:
+        def __init__(self, *a, **k): self.out = b""
+        def write(self, b):
+            cmd = b.decode("ascii").strip(); log.append(cmd)
+            self.out += b"\r\nERROR\r\n" if cmd.startswith("AT+CPMS") else b"\r\nOK\r\n"
+        def read_all(self):
+            o, self.out = self.out, b""
+            return o
+        def close(self): pass
+    pos.serial.Serial = NoCpms
+    _run_listener(app, 0.4)
+    assert any(c.startswith("AT+CMGL") for c in log)
+
+
+def _ports(*items):
+    from types import SimpleNamespace
+    return [SimpleNamespace(device=d, description=desc, hwid="") for d, desc in items]
+
+
+def test_auto_port_finds_the_nokia_and_never_pokes_other_ports(make_app, pos):
+    app = make_app(com_port="AUTO")
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port (COM1)"),
+                                            ("COM5", "Nokia 2690 USB Modem (COM5)"))
+    opened, log = [], []
+    pos.serial.Serial = _nokia_modem_class(log, {"COM5"}, opened)
+    _run_listener(app)
+    assert "VF-CASH_026220926318" in {r[3] for r in app.rows_by_iid.values()}
+    assert "COM5" in opened and "COM1" not in opened           # a modem-like port exists -> only that one is probed
+
+
+def test_auto_port_probes_plain_ports_when_none_looks_like_a_modem(make_app, pos):
+    app = make_app(com_port="AUTO")
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port"), ("COM7", "USB Serial Port"))
+    opened, log = [], []
+    pos.serial.Serial = _nokia_modem_class(log, {"COM7"}, opened)
+    assert pos.find_modem_port("9600", probe_timeout=0.2) == "COM7"
+
+
+def test_auto_port_returns_none_when_nothing_answers(make_app, pos):
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port"))
+    pos.serial.Serial = _nokia_modem_class([], set())
+    assert pos.find_modem_port(9600, probe_timeout=0.2) is None
+
+
+def test_explicit_com_port_is_not_auto_detected(make_app, pos):
+    app = make_app(com_port="COM9")
+    pos._list_serial_ports = lambda: (_ for _ in ()).throw(AssertionError("must not scan"))
+    opened = []
+    pos.serial.Serial = _nokia_modem_class([], {"COM9"}, opened)
+    _run_listener(app, 0.3)
+    assert opened and set(opened) == {"COM9"}
 
 
 def test_server_can_be_stopped_and_restarted(make_app):
