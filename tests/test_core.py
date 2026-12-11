@@ -1,5 +1,6 @@
 import ast
 import csv
+import os
 import threading
 import time
 from datetime import datetime
@@ -630,6 +631,84 @@ def test_explicit_com_port_is_not_auto_detected(make_app, pos):
     assert opened and set(opened) == {"COM9"}
 
 
+# ---------------------------------------------------------------- Gammu driver (second modem backend)
+GAMMU_BODY = VF_REAL_SMS_3.replace("\n", " ")
+GAMMU_OUT = (
+    'Location 1, folder "Inbox", SIM memory, Inbox folder\r\n'
+    "SMS message\r\n"
+    'SMSC number          : "+201000000000"\r\n'
+    "Sent                 : Thu 10 Dec 2026 10:15:30 AM +0200\r\n"
+    "Coding               : Default GSM alphabet (no compression)\r\n"
+    'Remote number        : "Someone"\r\n'
+    "Status               : Read\r\n"
+    "\r\n"
+    "old message already read\r\n"
+    "\r\n"
+    'Location 2, folder "Inbox", SIM memory, Inbox folder\r\n'
+    "SMS message\r\n"
+    "Coding               : Unicode (UCS2, no compression)\r\n"
+    'Remote number        : "VF-Cash"\r\n'
+    "Status               : UnRead\r\n"
+    "\r\n"
+    + GAMMU_BODY + "\r\n"
+    "\r\n"
+    "2 SMS parts in 2 SMS sequences\r\n"
+)
+
+
+def test_parse_gammu_sms_reads_sender_status_and_body(pos):
+    msgs = pos.parse_gammu_sms(GAMMU_OUT)
+    assert [(m["sender"], m["status"]) for m in msgs] == [("Someone", "Read"), ("VF-Cash", "UnRead")]
+    assert msgs[1]["body"] == GAMMU_BODY                      # summary line is not part of the body
+    assert msgs[1]["locations"] == ["2"] and msgs[0]["body"] == "old message already read"
+
+
+def test_parse_gammu_sms_garbage_returns_empty(pos):
+    assert pos.parse_gammu_sms("") == []
+    assert pos.parse_gammu_sms("Something went wrong\nNo phone\n") == []
+
+
+def _run_gammu_listener(app, pos, outputs, seconds=0.5):
+    calls = []
+
+    def fake(exe, cfg, args, timeout=60):
+        calls.append((exe, list(args), open(cfg, encoding="ascii").read() if os.path.exists(cfg) else ""))
+        out = outputs[min(len(calls) - 1, len(outputs) - 1)]
+        return out if isinstance(out, tuple) else (0, out)
+    pos._run_gammu = fake
+    _run_listener(app, seconds)
+    return calls
+
+
+def test_gammu_listener_processes_only_unread_once_and_never_deletes(make_app, pos):
+    app = make_app(modem_driver="Gammu", gammu_path="gammu.exe", gammu_connection="at", com_port="COM5",
+                   delete_sim_sms=True)
+    got = []
+    real = app.process_sms
+    app.process_sms = lambda s, m: (got.append((s, m)), real(s, m))
+    calls = _run_gammu_listener(app, pos, [GAMMU_OUT])
+    assert len(calls) >= 2                                      # polled repeatedly...
+    assert [(s, m) for s, m in got] == [("VF-Cash", GAMMU_BODY)]  # ...but the SMS was processed exactly once
+    assert "VF-CASH_026220926318" in {r[3] for r in app.rows_by_iid.values()}
+    assert all(c[1][:1] == ["getallsms"] for c in calls)        # no deletesms: unverified output must not drive deletes
+    assert calls[0][0] == "gammu.exe" and "port = com5:" in calls[0][2] and "connection = at" in calls[0][2]
+
+
+def test_gammu_listener_survives_errors_and_unparseable_output(make_app, pos):
+    app = make_app(modem_driver="gammu", com_port="COM5")
+    app.process_sms = lambda s, m: (_ for _ in ()).throw(AssertionError("nothing to process"))
+    calls = _run_gammu_listener(app, pos, [(1, "Error opening device"), (0, "garbage\nlines\n")], seconds=0.5)
+    assert len(calls) >= 2
+
+
+def test_gammu_auto_port_uses_detected_modem(make_app, pos):
+    app = make_app(modem_driver="gammu", com_port="AUTO")
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port"), ("COM5", "Nokia 2690 USB Modem"))
+    pos.serial.Serial = _nokia_modem_class([], {"COM5"})
+    calls = _run_gammu_listener(app, pos, [GAMMU_OUT])
+    assert calls and "port = com5:" in calls[0][2]
+
+
 def test_server_can_be_stopped_and_restarted(make_app):
     import json
     import urllib.error
@@ -1019,3 +1098,9 @@ def test_python38_syntax_compatibility():
         # explicitly forbid JoinedStr FormattedValue spans or newer AST nodes like Match.
         for node in ast.walk(tree):
             assert node.__class__.__name__ != "Match", f"Python 3.10 match/case forbidden in {py_file}"
+
+
+def test_gammu_rejects_config_injection_in_settings(make_app, pos):
+    app = make_app(modem_driver="gammu", com_port="COM5", gammu_connection="at\nport = evil")
+    calls = _run_gammu_listener(app, pos, [GAMMU_OUT], seconds=0.3)
+    assert calls == []                                          # gammu is never started with a tampered config

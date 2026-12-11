@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -281,6 +282,83 @@ def find_modem_port(baud, preferred="", probe_timeout=1.5):
                 except Exception:
                     pass
     return None
+
+
+# ---------------------------------------------------------------- Gammu backend (alternative to raw AT commands)
+_GAMMU_LOCATION = re.compile(r"^Location\s+(\d+),\s*folder\s+\"([^\"]*)\"")
+_GAMMU_HEADER = re.compile(r"^([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$")
+_GAMMU_SUMMARY = re.compile(r"^\d+\s+SMS\s+parts?\s+in\s+\d+\s+SMS\s+sequences?", re.IGNORECASE)
+
+
+def decode_process_output(raw):
+    """Gammu prints in the console code page: try UTF-8, then Windows Arabic (cp1256)."""
+    if not isinstance(raw, (bytes, bytearray)):
+        return str(raw)
+    for enc in ("utf-8", "cp1256"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def parse_gammu_sms(text):
+    """Parse `gammu getallsms` output into [{'locations': [...], 'folder', 'sender', 'status', 'body'}].
+    Unknown layouts give an empty list (the caller logs the raw output so the parser can be fixed)."""
+    messages, cur, locs, state = [], None, [], ""
+
+    def close():
+        nonlocal cur
+        if cur is not None and cur.get("sender"):
+            cur["body"] = "\n".join(cur["lines"]).strip()
+            del cur["lines"]
+            messages.append(cur)
+        cur = None
+
+    for raw_line in str(text).splitlines():
+        line = raw_line.rstrip("\r\n")
+        m = _GAMMU_LOCATION.match(line.strip())
+        if m:
+            if state in ("body", "header"):
+                close()
+                locs = []
+            locs.append(m.group(1))
+            folder = m.group(2)
+            state = "locations"
+            continue
+        if _GAMMU_SUMMARY.match(line.strip()):
+            close()
+            locs, state = [], ""
+            continue
+        if state == "locations":
+            if line.strip().lower() == "sms message":
+                cur = {"locations": list(locs), "folder": folder, "sender": "", "status": "", "lines": []}
+                state = "header"
+            continue
+        if state == "header":
+            if not line.strip():
+                state = "body"
+                continue
+            h = _GAMMU_HEADER.match(line.strip())
+            if h:
+                key, val = h.group(1).strip().lower(), h.group(2).strip().strip('"')
+                if key == "remote number":
+                    cur["sender"] = val
+                elif key == "status":
+                    cur["status"] = val
+            continue
+        if state == "body":
+            cur["lines"].append(line)
+    close()
+    return messages
+
+
+def _run_gammu(exe, config_path, args, timeout=60):
+    """Run gammu.exe once. Returns (return_code, output_text). No shell is involved."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run([exe, "-c", config_path] + list(args), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=timeout, creationflags=flags)
+    return proc.returncode, decode_process_output(proc.stdout)
 
 
 def sanitize_csv_cell(value):
@@ -1407,6 +1485,9 @@ class EWalletsPOSApp:
             "mode": "serial",
             "com_port": "AUTO",
             "serial_baud": "9600",
+            "modem_driver": "AT",
+            "gammu_path": "gammu",
+            "gammu_connection": "at",
             "serial_poll_sec": "3",
             "delete_sim_sms": True,
             "flask_port": "5000",
@@ -2450,12 +2531,28 @@ class EWalletsPOSApp:
         self.poll_entry.insert(0, str(self.settings.get("serial_poll_sec", "3")))
         self.poll_entry.pack(side="left")
 
+        drv_frame = tk.Frame(conn_frame, bg=THEME["bg_card"])
+        drv_frame.grid(row=3, column=0, columnspan=4, sticky="w")
+        drv_row = tk.Frame(drv_frame, bg=THEME["bg_card"])
+        drv_row.pack(anchor="w", pady=(2, 4))
+        tk.Label(drv_row, text="Modem driver:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
+        self.modem_driver_var = tk.StringVar(value="Gammu" if str(self.settings.get("modem_driver", "AT")).upper() == "GAMMU" else "AT")
+        ttk.Combobox(drv_row, textvariable=self.modem_driver_var, values=["AT", "Gammu"], state="readonly", width=8).pack(side="left", padx=(0, 12))
+        tk.Label(drv_row, text="gammu.exe:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
+        self.gammu_path_entry = ttk.Entry(drv_row, width=28)
+        self.gammu_path_entry.insert(0, str(self.settings.get("gammu_path", "gammu")))
+        self.gammu_path_entry.pack(side="left", padx=(0, 12))
+        tk.Label(drv_row, text="Connection:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
+        self.gammu_conn_entry = ttk.Entry(drv_row, width=8)
+        self.gammu_conn_entry.insert(0, str(self.settings.get("gammu_connection", "at")))
+        self.gammu_conn_entry.pack(side="left")
+
         self.delete_sim_var = tk.BooleanVar(value=bool(self.settings.get("delete_sim_sms", True)))
         ttk.Checkbutton(
-            conn_frame,
-            text="Auto-delete processed SMS from SIM card (prevents SIM memory filling up after ~40 messages)",
+            drv_frame,
+            text="Auto-delete processed SMS from SIM card (AT driver only; prevents SIM memory filling up after ~40 messages)",
             variable=self.delete_sim_var,
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 10))
+        ).pack(anchor="w", pady=(2, 10))
 
         ttk.Separator(conn_frame, orient="horizontal").grid(row=4, column=0, columnspan=4, sticky="ew", pady=6)
 
@@ -3144,6 +3241,9 @@ class EWalletsPOSApp:
                 "mode": self.mode_var.get(),
                 "com_port": self.com_entry.get().strip().upper() or "AUTO",
                 "serial_baud": self.baud_var.get().strip() or "9600",
+                "modem_driver": self.modem_driver_var.get() or "AT",
+                "gammu_path": self.gammu_path_entry.get().strip() or "gammu",
+                "gammu_connection": self.gammu_conn_entry.get().strip() or "at",
                 "serial_poll_sec": self.poll_entry.get().strip() or "3",
                 "delete_sim_sms": self.delete_sim_var.get(),
                 "flask_port": port_val,
@@ -4065,7 +4165,75 @@ class EWalletsPOSApp:
                 pass
             logger.info("Android server stopped.")
 
+    def start_gammu_listener(self, stop_event):
+        """Modem driver "Gammu": poll `gammu getallsms`, process each UnRead message once.
+        Deliberately never deletes messages from the phone (output format not verified on real hardware)."""
+        exe = str(self.settings.get("gammu_path", "") or "gammu").strip()
+        connection = str(self.settings.get("gammu_connection", "") or "at").strip()
+        try:
+            baud = int(self.settings.get("serial_baud", 9600))
+        except (TypeError, ValueError):
+            baud = 9600
+        try:
+            poll_sec = max(1, int(float(self.settings.get("serial_poll_sec", 3))))
+        except (TypeError, ValueError):
+            poll_sec = 3
+        logger.info(f"Starting Gammu listener ({exe}, connection '{connection}')...")
+        retry_delay = 5
+        seen = set()
+
+        while self.is_running and not stop_event.is_set():
+            cfg_path = None
+            try:
+                port = str(self.settings["com_port"]).strip()
+                if port.upper() in ("", "AUTO"):
+                    port = find_modem_port(baud)
+                    if not port:
+                        raise RuntimeError("AUTO: no COM port answered AT with OK - is the phone plugged in and in modem mode?")
+                    logger.info(f"AUTO detected the modem on {port}.")
+                if not re.fullmatch(r"[A-Za-z0-9._\\-]+", port) or not re.fullmatch(r"[A-Za-z0-9_]+", connection):
+                    raise RuntimeError("Invalid COM port or Gammu connection name in settings.")
+                fd, cfg_path = tempfile.mkstemp(suffix=".gammurc")
+                with os.fdopen(fd, "w", encoding="ascii") as cfg:
+                    cfg.write(f"[gammu]\nport = {port.lower()}:\nconnection = {connection}\n")
+                retry_delay = 5
+
+                while self.is_running and not stop_event.is_set():
+                    rc, output = _run_gammu(exe, cfg_path, ["getallsms"])
+                    if rc != 0:
+                        raise RuntimeError(f"gammu exited with code {rc}: {output.strip()[:300]}")
+                    messages = parse_gammu_sms(output)
+                    if not messages and output.strip():
+                        logger.warning("Gammu output not recognised (empty inbox or unknown layout): %r", output[:500])
+                    for msg in messages:
+                        if msg["status"].lower() != "unread":
+                            continue
+                        key = (tuple(msg["locations"]), msg["folder"], msg["sender"], msg["body"])
+                        if key in seen:
+                            continue
+                        if len(seen) > 5000:
+                            seen.clear()                      # replay protection in process_sms still guards duplicates
+                        seen.add(key)
+                        self.process_sms(msg["sender"], msg["body"])
+                    if stop_event.wait(poll_sec):
+                        break
+            except Exception as e:
+                if self.is_running and not stop_event.is_set():
+                    logger.error(f"Gammu error: {e}", exc_info=True)
+                    logger.info(f"Retrying in {retry_delay} seconds...")
+                    stop_event.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 60)
+            finally:
+                if cfg_path:
+                    try:
+                        os.remove(cfg_path)
+                    except OSError:
+                        pass
+        logger.info("Gammu listener stopped.")
+
     def start_serial_listener(self, stop_event):
+        if str(self.settings.get("modem_driver", "AT")).strip().upper() == "GAMMU":
+            return self.start_gammu_listener(stop_event)
         logger.info(f"Starting Serial listener on {self.settings['com_port']}...")
         retry_delay = 5
 
