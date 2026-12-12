@@ -57,6 +57,7 @@ def make_app(pos):
         app.current_date_str = time.strftime("%Y-%m-%d")
         app.recent_balance_msgs, app.verify_armed_until = [], 0.0
         app.sms_outbox, app.modem_ready, app.approval_codes, app.approval_sms_times = [], False, {}, []
+        app.modem_jobs = []
         app.root = MagicMock()
         app.root.after = lambda ms, fn, *a: fn(*a)          # run "later" calls immediately
         app.printed = []

@@ -30,7 +30,7 @@ Based on the four principles in [andrej-karpathy-skills](https://github.com/mult
   verification needs a test in `tests/test_core.py`.
 - **One lock for shared state.** `security_db`, `sheets_queue` and the CSV are touched from several threads;
   use `self.state_lock`.
-- **Never store the wallet PIN** anywhere (code, config, logs, UI).
+- **Never store the wallet PIN** anywhere (code, config, logs, UI). The only allowed use: the cashier types it in a masked prompt for one USSD balance check; it goes to the modem once, is wiped, and is never written to disk or logs (`ussd_balance`, `check_balance_ussd`).
 - **Never commit secrets or runtime data** (`credentials.json`, `vfcash_config.json`, `security_db.json`,
   `*.csv`, `*.log`). `.gitignore` covers them; don't override it.
 - No test of the real modem, printer or Windows 7 exists. Don't claim hardware behaviour was verified.

@@ -254,6 +254,29 @@ def select_modem_storages(ser, stop_event=None):
     return accepted
 
 
+def _looks_like_modem(info):
+    text = f"{getattr(info, 'description', '')} {getattr(info, 'hwid', '')}".lower()
+    return any(h in text for h in MODEM_PORT_HINTS)
+
+
+PHONE_HELP = ("Plug the phone in with its USB cable and choose 'PC Suite' mode on the phone (not Mass Storage / Data transfer). "
+              "Close Nokia PC Suite if it is open (it keeps the port busy) and install the Nokia USB driver if Windows asks for it.")
+
+
+def describe_phone_state():
+    """Passive check (opens no port): (found, one-line message with guidance)."""
+    try:
+        infos = _list_serial_ports()
+    except Exception:
+        infos = []
+    modem = [i for i in infos if _looks_like_modem(i)]
+    if modem:
+        return True, f"Phone found: {modem[0].description} on {modem[0].device}"
+    if infos:
+        return False, f"COM ports found ({', '.join(i.device for i in infos)}) but none looks like a phone. {PHONE_HELP}"
+    return False, f"No phone found. {PHONE_HELP}"
+
+
 def find_modem_port(baud, preferred="", probe_timeout=1.5):
     """Return the COM port that answers 'AT' with OK, or None.
     Ports whose Windows name looks like a modem/phone (e.g. 'Nokia ... USB Modem') are tried alone first;
@@ -263,11 +286,7 @@ def find_modem_port(baud, preferred="", probe_timeout=1.5):
     except Exception:
         return None
 
-    def looks_like_modem(info):
-        text = f"{getattr(info, 'description', '')} {getattr(info, 'hwid', '')}".lower()
-        return any(h in text for h in MODEM_PORT_HINTS)
-
-    modem_like = [i for i in infos if looks_like_modem(i)]
+    modem_like = [i for i in infos if _looks_like_modem(i)]
     candidates = modem_like or infos
     for info in sorted(candidates, key=lambda i: i.device != preferred):
         ser = None
@@ -323,6 +342,73 @@ def send_sms_at(ser, number, text, stop_event=None):
     return bool(re.search(r"(?m)^OK\s*$", reply))
 
 
+HELP_TEXT = """HELP / مساعدة
+
+1) توصيل الموبايل / Connect the phone
+ - وصّل الكابل واختار وضع "PC Suite" على الموبايل (مش Mass Storage).
+   Plug the USB cable and choose "PC Suite" mode on the phone.
+ - اقفل Nokia PC Suite لو مفتوح، لأنه بيمسك المنفذ. / Close Nokia PC Suite if it is open.
+ - الشريط تحت اسم البرنامج بيقولك لو الموبايل ظاهر. / The line under the title shows if the phone is seen.
+ - في Settings سيب COM Port على AUTO واضغط Test phone.
+
+2) التشغيل / Start
+ - زرار ▶ Start فوق على اليمين، أو اضغط F5 (نفس الزرار بيوقف). / Top-right Start button, or press F5 (it also stops).
+ - لازم الشريط الأخضر RUNNING يظهر. / The badge must turn to RUNNING.
+
+3) الحالات / Statuses
+ - PAID / OK: العملية اتحققت والرصيد مطابق. / verified, the balance matches.
+ - NEEDS REVIEW: الرصيد مش مطابق. افتح تطبيق المحفظة، اتأكد من الرصيد الحقيقي، وبعدين Approve Selected (Ctrl+Enter).
+   Check the real balance in the wallet app first, then approve.
+
+4) Check Balance (USSD)
+ - زرار 💰 Check Balance بيطلب *9*13# ويدخل الرقم السري PIN مرة واحدة ويرجّع الرصيد الحقيقي، ولو مطابق بيأكد العمليات المعلّقة.
+   It dials *9*13#, sends the PIN once and uses the real balance to confirm pending payments.
+ - الـPIN بتكتبه كل مرة، مش بيتحفظ في أي ملف ولا لوج. / The PIN is typed every time and never saved to a file or log.
+ - بيشتغل مع الـ AT driver والبرنامج شغّال بس. / Works only with the AT driver while the system is running.
+
+5) لو مفيش رسايل بتتقرا / If no SMS is read
+ - Test phone → ابعتلي النتيجة. / Run Test phone and send the result.
+ - لو فشل AT جرّب Modem driver = Gammu (محتاج gammu.exe).
+ - ملف pos_system.log جنب البرنامج فيه التفاصيل. / pos_system.log next to the program has the details.
+"""
+
+VF_BALANCE_USSD = "*9*13#"        # shortcut: Vodafone Cash only; other wallets need their own code
+_USSD_REPLY = re.compile(r'\+CUSD:\s*(\d)(?:\s*,\s*"([^"]*)"(?:\s*,\s*(\d+))?)?')
+_USSD_DONE = r'\+CUSD:\s*\d\s*,\s*"[^"]*"\s*,\s*\d+|\+CUSD:\s*\d\s*[\r\n]'
+
+
+def parse_ussd_reply(raw):
+    """'+CUSD: 1,"text",15' -> (1, 'text'). Status 1 = the network waits for input. UCS-2 hex text (dcs 72) is decoded."""
+    m = _USSD_REPLY.search(str(raw))
+    return (int(m.group(1)), decode_ucs2_hex(m.group(2) or "")) if m else None
+
+
+def ussd_balance(ser, pin, stop_event=None, timeout=30):
+    """Vodafone Cash balance by USSD: *9*13#, then the wallet PIN. The PIN goes to the modem once; it is never logged or kept."""
+    if not re.fullmatch(r"\d{4,8}", str(pin)):
+        raise ValueError("PIN must be 4 to 8 digits.")
+    try:
+        ser.write(f'AT+CUSD=1,"{VF_BALANCE_USSD}",15\r'.encode("ascii"))
+        reply, ok = _wait_for(ser, _USSD_DONE, timeout, stop_event)
+        parsed = parse_ussd_reply(reply) if ok else None
+        if parsed is None:
+            raise RuntimeError("The network did not answer the USSD request.")
+        if parsed[0] == 1:                                     # the network asks for the PIN
+            ser.write(f'AT+CUSD=1,"{pin}",15\r'.encode("ascii"))
+            reply, ok = _wait_for(ser, _USSD_DONE, timeout, stop_event)
+            parsed = parse_ussd_reply(reply) if ok else None
+            if parsed is None:
+                raise RuntimeError("The network did not answer after the PIN.")
+        for rx in BALANCE_RES:
+            m = rx.search(normalize_sms_text(parsed[1]))
+            if m:
+                return float(m.group(1).replace(",", ""))
+        raise RuntimeError("Could not read a balance from the reply (wrong PIN?).")
+    finally:
+        ser.write(b"AT+CUSD=2\r")                             # always close the session
+        _wait_for(ser, r"(?m)^OK", min(2, timeout), stop_event)
+
+
 def run_phone_test(settings):
     """Plain-words check of the USB phone for the Settings page. It only COUNTS stored messages:
     listing, reading or deleting would mark payments as read and lose them. Tests the AT driver only."""
@@ -335,8 +421,7 @@ def run_phone_test(settings):
     if port.upper() in ("", "AUTO"):
         port = find_modem_port(baud)
         if not port:
-            return ["No COM port answered like a phone.",
-                    "Plug the phone in with its USB cable, wait for Windows to finish installing it, then test again."]
+            return ["No COM port answered like a phone.", describe_phone_state()[1]]
         out.append(f"Found the phone on {port}.")
     ser = None
     try:
@@ -1418,6 +1503,7 @@ class EWalletsPOSApp:
         self.rows_by_iid = {}
         self.recent_balance_msgs = []     # (timestamp, wallet, balance) of balance replies seen lately
         self.verify_armed_until = 0.0
+        self.modem_jobs = []              # callables(ser) run by the listener thread that owns the phone
         self.sms_outbox, self.modem_ready = [], False      # SMS waiting for the listener thread / phone connected & initialised
         self.approval_codes, self.approval_sms_times = {}, []   # txn -> {code, exp, tries} (memory only) / send times
         self.flask_app = Flask(__name__)
@@ -1449,10 +1535,13 @@ class EWalletsPOSApp:
         self.notebook.add(self.tab_dashboard, text="  Dashboard  ")
         self.notebook.add(self.tab_receipt, text="  Receipt Designer  ")
         self.notebook.add(self.tab_settings, text="  Settings & Controls  ")
+        self.tab_help = ttk.Frame(self.notebook, style="App.TFrame")
+        self.notebook.add(self.tab_help, text="  Help  ")
 
         self.build_dashboard()
         self.build_receipt_designer()
         self.build_settings()
+        self.build_help()
         self.load_history_to_dashboard()
 
         try:
@@ -1461,6 +1550,7 @@ class EWalletsPOSApp:
             pass
 
         self._bind_shortcuts()
+        self._refresh_phone_status()
         self.check_security_warnings()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -1528,6 +1618,8 @@ class EWalletsPOSApp:
             bg=THEME["bg_header"],
             fg=THEME["fg_header_sub"],
         ).pack(anchor="w")
+        self.phone_label = tk.Label(left, text="📱 …", font=("Segoe UI", 9), bg=THEME["bg_header"], fg=THEME["fg_header_sub"])
+        self.phone_label.pack(anchor="w")
 
         right = tk.Frame(header, bg=THEME["bg_header"])
         right.pack(side="right")
@@ -1541,6 +1633,19 @@ class EWalletsPOSApp:
             pady=6,
         )
         self.status_label.pack(side="right")
+        self.stop_btn = ttk.Button(right, text="■ Stop", style="Danger.TButton", command=self.stop_system_ui, state="disabled")
+        self.stop_btn.pack(side="right", padx=(0, 10))
+        self.start_btn = ttk.Button(right, text="▶ Start System (F5)", style="Primary.TButton", command=self.start_system)
+        self.start_btn.pack(side="right", padx=(0, 6))
+
+    def build_help(self):
+        box = tk.Text(self.tab_help, wrap="word", font=("Segoe UI", 11), relief="flat", padx=18, pady=14, bg=THEME["bg_card"])
+        box.insert("1.0", HELP_TEXT)
+        box.config(state="disabled")
+        sb = ttk.Scrollbar(self.tab_help, command=box.yview)
+        box.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        box.pack(fill="both", expand=True, padx=16, pady=16)
 
     def _bind_shortcuts(self):
         try:
@@ -1934,12 +2039,6 @@ class EWalletsPOSApp:
         btn_frame = ttk.Frame(self.tab_dashboard, style="App.TFrame")
         btn_frame.pack(fill="x", padx=16, pady=(0, 8))
 
-        self.start_btn = ttk.Button(btn_frame, text="▶ Start System (F5)", style="Primary.TButton", command=self.start_system)
-        self.start_btn.pack(side="left", padx=(0, 8))
-
-        self.stop_btn = ttk.Button(btn_frame, text="■ Stop", style="Danger.TButton", command=self.stop_system_ui, state="disabled")
-        self.stop_btn.pack(side="left", padx=(0, 16))
-
         self.approve_btn = ttk.Button(btn_frame, text="✓ Approve Selected", style="Success.TButton", command=self.approve_selected)
         self.approve_btn.pack(side="left", padx=(0, 8))
 
@@ -1948,6 +2047,9 @@ class EWalletsPOSApp:
 
         self.arm_btn = ttk.Button(btn_frame, text="⏱ Expect Balance Check", command=self.arm_verify)
         self.arm_btn.pack(side="left", padx=(0, 8))
+
+        self.ussd_btn = ttk.Button(btn_frame, text="💰 Check Balance (USSD)", command=self.check_balance_ussd)
+        self.ussd_btn.pack(side="left", padx=(0, 8))
 
         ttk.Button(btn_frame, text="🧪 Simulate SMS", command=self.open_simulate_sms_dialog).pack(side="right")
 
@@ -3814,6 +3916,65 @@ class EWalletsPOSApp:
         messagebox.showerror("Wrong code", "The code is wrong or expired. Nothing was approved.")
         return False
 
+    def _run_modem_jobs(self, ser):
+        with self.state_lock:
+            jobs, self.modem_jobs = self.modem_jobs, []
+        for job in jobs:
+            try:
+                job(ser)
+            except Exception as e:
+                logger.error(f"Modem job error: {e}")
+
+    def check_balance_ussd(self):
+        """Button: real Vodafone Cash balance through the phone. The PIN is typed each time, sent once, never stored."""
+        if not (self.is_running and self.modem_ready) or str(self.settings.get("modem_driver", "AT")).upper() == "GAMMU":
+            messagebox.showinfo("Check Balance", "Start the system with the USB phone connected first (AT driver only).")
+            return
+        pin = simpledialog.askstring("Wallet PIN", "Enter the Vodafone Cash PIN (digits only).\nIt is sent once to the phone and never saved.",
+                                     show="*", parent=self.root)
+        if not pin:
+            return
+        pin = pin.strip()
+        if not re.fullmatch(r"\d{4,8}", pin):
+            messagebox.showerror("Wallet PIN", "The PIN must be 4 to 8 digits (English numbers).")
+            return
+        box = [pin]
+
+        def job(ser):
+            p, box[0] = box[0], None                          # the PIN lives only until this job runs
+            try:
+                balance = ussd_balance(ser, p, self.stop_event)
+            except Exception as e:
+                self.root.after(0, messagebox.showerror, "Check Balance failed", str(e))
+                return
+            self.root.after(0, self._ussd_balance_done, balance)
+        with self.state_lock:
+            self.modem_jobs.append(job)
+        logger.info("Balance check by USSD queued.")
+
+    def _ussd_balance_done(self, balance):
+        """UI thread. The carrier's own answer: recorded like a balance reply, so a conflicting forged SMS blocks approval."""
+        now = time.time()
+        with self.state_lock:
+            self.recent_balance_msgs = [x for x in self.recent_balance_msgs if now - x[0] <= VERIFY_WINDOW_SEC] + [(now, "VF-CASH", balance)]
+        logger.info(f"USSD balance for VF-CASH: {balance}")
+        messagebox.showinfo("Vodafone Cash balance", f"{balance:.2f} EGP")
+        self._apply_verified_balance("VF-CASH", balance)
+
+    def _refresh_phone_status(self):
+        if str(self.settings.get("mode", "serial")) != "serial":
+            text = "📱 Android Wi-Fi mode"
+        elif self.is_running and self.modem_ready:
+            text = "📱 Phone connected - reading SMS"
+        else:
+            found, msg = describe_phone_state()
+            text = ("📱 " if found else "⚠ ") + msg
+        try:
+            self.phone_label.config(text=text[:150])
+            self.root.after(5000, self._refresh_phone_status)
+        except Exception:
+            pass
+
     def _drain_outbox(self, send):
         """Called by the listener thread (which owns the phone): send every queued SMS with send(number, text)."""
         with self.state_lock:
@@ -4496,6 +4657,7 @@ class EWalletsPOSApp:
 
                 while self.is_running and not stop_event.is_set():
                     self._drain_outbox(lambda n, t: send_sms_at(ser, n, t, stop_event))
+                    self._run_modem_jobs(ser)
                     if storage_cmds:
                         # one storage per poll, alternating SIM / phone memory
                         at_exchange(ser, storage_cmds[poll_no % len(storage_cmds)], stop_event, 1.5)

@@ -1304,3 +1304,104 @@ def test_listener_sends_queued_sms_and_tracks_modem_ready(make_app, pos):
     _run_listener(app, 0.5)
     assert b'AT+CMGS="+201000000000"\r' in log and b"POS approve 123456: 100 EGP\x1a" in log
     assert app.sms_outbox == [] and True in seen_ready and app.modem_ready is False
+
+
+# ---------------------------------------------------------------- phone detection, USSD balance (*9*13#), Help
+def test_phone_state_is_passive_and_guides_the_cashier(pos):
+    def boom(*a, **k):
+        raise AssertionError("detection must not open any port")
+    pos.serial.Serial = boom
+    pos._list_serial_ports = lambda: _ports(("COM5", "Nokia 2690 USB Modem (COM5)"))
+    found, msg = pos.describe_phone_state()
+    assert found and "COM5" in msg and "Nokia 2690" in msg
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port"))
+    found, msg = pos.describe_phone_state()
+    assert not found and "COM1" in msg and "PC Suite" in msg
+    pos._list_serial_ports = lambda: []
+    found, msg = pos.describe_phone_state()
+    assert not found and "PC Suite" in msg and "plug" in msg.lower()
+
+
+def test_help_text_covers_start_f5_phone_and_pin(pos):
+    for word in ("F5", "PC Suite", "Test phone", "NEEDS REVIEW", "PIN"):
+        assert word in pos.HELP_TEXT
+
+
+def test_parse_ussd_reply_plain_prompt_and_ucs2(pos):
+    assert pos.parse_ussd_reply('\r\n+CUSD: 1,"Enter PIN",15\r\n') == (1, "Enter PIN")
+    body = "رصيد حسابك في فودافون كاش الحالي 37.04 جنيه"
+    assert pos.parse_ussd_reply(f'+CUSD: 0,"{body}",15') == (0, body)
+    hexed = body.encode("utf-16-be").hex().upper()
+    assert pos.parse_ussd_reply(f'+CUSD: 0,"{hexed}",72') == (0, body)
+    assert pos.parse_ussd_reply("OK") is None
+
+
+BAL_REPLY = "رصيد حسابك في فودافون كاش الحالي 37.04 جنيه"
+
+
+class UssdModem:
+    def __init__(self, log, reply=BAL_REPLY, silent=False):
+        self.log, self.reply, self.silent, self.out = log, reply, silent, b""
+    def write(self, b):
+        cmd = b.decode("ascii").strip()
+        self.log.append(cmd)
+        if self.silent:
+            return
+        if cmd == 'AT+CUSD=1,"*9*13#",15':
+            self.out += '\r\nOK\r\n\r\n+CUSD: 1,"ادخل الرقم السري",15\r\n'.encode("utf-8")
+        elif cmd.startswith('AT+CUSD=1,"'):
+            self.out += f'\r\nOK\r\n\r\n+CUSD: 0,"{self.reply}",15\r\n'.encode("utf-8")
+        else:
+            self.out += b"\r\nOK\r\n"
+    def read_all(self):
+        o, self.out = self.out, b""
+        return o
+    def close(self): pass
+
+
+def test_ussd_balance_sends_code_then_pin_then_closes_the_session(pos):
+    log = []
+    assert pos.ussd_balance(UssdModem(log), "123456") == 37.04
+    assert log == ['AT+CUSD=1,"*9*13#",15', 'AT+CUSD=1,"123456",15', "AT+CUSD=2"]
+
+
+def test_ussd_balance_rejects_bad_pin_silence_and_unreadable_reply(pos):
+    for bad in ("", "12 34", "12a456", '1";AT', "1" * 9):
+        log = []
+        with pytest.raises(ValueError):
+            pos.ussd_balance(UssdModem(log), bad)
+        assert log == []                                          # nothing reaches the modem
+    log = []
+    with pytest.raises(RuntimeError):
+        pos.ussd_balance(UssdModem(log, silent=True), "123456", timeout=0.3)
+    assert log[-1] == "AT+CUSD=2"                                 # the session is always cancelled
+    with pytest.raises(RuntimeError) as err:
+        pos.ussd_balance(UssdModem([], reply="الرقم السري غير صحيح"), "123456")
+    assert "123456" not in str(err.value)
+
+
+def test_check_balance_button_queues_a_job_and_applies_the_balance_without_logging_the_pin(make_app, pos):
+    app = make_app()
+    app.modem_ready = True
+    pos.simpledialog.askstring = lambda *a, **k: "123456"
+    applied, log = [], []
+    app._apply_verified_balance = lambda w, b: applied.append((w, b))
+    app.check_balance_ussd()
+    assert len(app.modem_jobs) == 1 and applied == []
+    pos.serial.Serial = lambda *a, **k: UssdModem(log)
+    _run_listener(app, 0.5)
+    assert applied == [("VF-CASH", 37.04)] and app.modem_jobs == []
+    assert any(x[1] == "VF-CASH" and x[2] == 37.04 for x in app.recent_balance_msgs)   # a forged SMS balance would now conflict
+    assert "123456" not in open("pos_system.log", encoding="utf-8").read()
+
+
+def test_check_balance_needs_a_running_phone_and_a_valid_pin(make_app, pos):
+    app = make_app()
+    asked = []
+    pos.simpledialog.askstring = lambda *a, **k: (asked.append(1), "12ab")[1]
+    app.modem_ready = False
+    app.check_balance_ussd()
+    assert asked == [] and app.modem_jobs == []                  # no phone: do not even ask for the PIN
+    app.modem_ready = True
+    app.check_balance_ussd()
+    assert asked == [1] and app.modem_jobs == []                 # bad PIN: nothing queued
