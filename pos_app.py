@@ -15,7 +15,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 from urllib.parse import quote as url_quote
 
 import gspread
@@ -122,6 +122,9 @@ BALANCE_RES = [
 VERIFY_SETTLE_MS = 10000      # wait this long after a balance reply before acting (a conflicting reply can still arrive)
 VERIFY_WINDOW_SEC = 180       # two different balances inside this window = conflict, nothing is approved
 VERIFY_MAX_AGE_SEC = 600      # ignore a balance reply whose own timestamp is older than this
+APPROVAL_CODE_TTL_SEC = 600   # SMS approval code lifetime
+APPROVAL_CODE_TRIES = 3       # wrong entries before the code is burnt
+MAX_APPROVAL_SMS_PER_HOUR = 10  # caps SMS cost if someone keeps triggering reviews
 
 
 def parse_balance_sms_timestamp(norm_text):
@@ -284,6 +287,88 @@ def find_modem_port(baud, preferred="", probe_timeout=1.5):
     return None
 
 
+def valid_sms(number, text):
+    """Number and text go straight into an AT / gammu command line, so only plain digits and printable ASCII pass."""
+    return bool(re.fullmatch(r"\+?\d{8,15}", str(number)) and re.fullmatch(r"[ -~]{1,160}", str(text)))
+
+
+def _wait_for(ser, pattern, timeout, stop_event=None):
+    """Read from the modem until `pattern` shows up. Returns (text_so_far, matched)."""
+    buf, deadline = "", time.time() + timeout
+    while time.time() < deadline:
+        if stop_event is not None:
+            if stop_event.wait(0.1):
+                break
+        else:
+            time.sleep(0.1)
+        chunk = ser.read_all()
+        buf += chunk.decode("utf-8", errors="ignore") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
+        if re.search(pattern, buf):
+            return buf, True
+    return buf, False
+
+
+def send_sms_at(ser, number, text, stop_event=None):
+    """Send one text-mode SMS (AT+CMGS). Returns True only when the modem confirmed with OK."""
+    if not valid_sms(number, text):
+        return False
+    ser.write(f'AT+CMGS="{number}"\r'.encode("ascii"))
+    reply, _ = _wait_for(ser, r"(?m)(>|^ERROR)", 5, stop_event)
+    if ">" not in reply:
+        if "ERROR" not in reply:
+            ser.write(b"\x1b")                    # ESC cancels a half-started send
+        return False
+    ser.write(text.encode("ascii") + b"\x1a")     # Ctrl-Z ends the message
+    reply, _ = _wait_for(ser, r"(?m)^(OK|ERROR|\+CM[ES] ERROR.*)\s*$", 30, stop_event)
+    return bool(re.search(r"(?m)^OK\s*$", reply))
+
+
+def run_phone_test(settings):
+    """Plain-words check of the USB phone for the Settings page. It only COUNTS stored messages:
+    listing, reading or deleting would mark payments as read and lose them. Tests the AT driver only."""
+    try:
+        baud = int(settings.get("serial_baud", 9600))
+    except (TypeError, ValueError):
+        baud = 9600
+    out = []
+    port = str(settings.get("com_port", "AUTO")).strip()
+    if port.upper() in ("", "AUTO"):
+        port = find_modem_port(baud)
+        if not port:
+            return ["No COM port answered like a phone.",
+                    "Plug the phone in with its USB cable, wait for Windows to finish installing it, then test again."]
+        out.append(f"Found the phone on {port}.")
+    ser = None
+    try:
+        ser = serial.Serial(port, baud, timeout=2)
+        if not at_exchange(ser, "AT")[0]:
+            return out + [f"{port} did not answer 'AT'. Wrong port, or another program is using it (press Stop first)."]
+        _, ati = at_exchange(ser, "ATI")
+        model = [l.strip() for l in ati.splitlines() if l.strip() and l.strip() not in ("ATI", "OK")]
+        out.append(f"Phone: {model[0] if model else 'unknown model'}")
+        at_exchange(ser, "AT+CMGF=1")
+        found = 0
+        for st in MODEM_STORAGES:
+            ok, reply = at_exchange(ser, f'AT+CPMS="{st}"')
+            m = re.search(r"\+CPMS:\s*(\d+),(\d+)", reply)
+            if ok and m:
+                found += 1
+                out.append(f"Storage {st}: {m.group(1)} of {m.group(2)} messages stored.")
+            else:
+                out.append(f"Storage {st}: not supported by this phone.")
+        out.append("OK: the phone looks ready." if found else
+                   "Problem: the phone accepts no message storage (SM/ME), so reading will probably fail.")
+    except Exception as e:
+        out.append(f"Could not open {port}: {e}")
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+    return out
+
+
 # ---------------------------------------------------------------- Gammu backend (alternative to raw AT commands)
 _GAMMU_LOCATION = re.compile(r"^Location\s+(\d+),\s*folder\s+\"([^\"]*)\"")
 _GAMMU_HEADER = re.compile(r"^([A-Za-z][A-Za-z ]*?)\s*:\s*(.*)$")
@@ -359,6 +444,14 @@ def _run_gammu(exe, config_path, args, timeout=60):
     proc = subprocess.run([exe, "-c", config_path] + list(args), stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=timeout, creationflags=flags)
     return proc.returncode, decode_process_output(proc.stdout)
+
+
+def atm_line(label, value, width):
+    """'AMOUNT ........ 500.00 EGP' filled with dots to exactly `width`; a value too long for one line is wrapped right-aligned."""
+    value = str(value)
+    if len(label) + len(value) + 3 <= width:
+        return [label + " " + "." * (width - len(label) - len(value) - 2) + " " + value]
+    return [label] + [value[i:i + width].rjust(width) for i in range(0, len(value), width)]
 
 
 def sanitize_csv_cell(value):
@@ -1325,6 +1418,8 @@ class EWalletsPOSApp:
         self.rows_by_iid = {}
         self.recent_balance_msgs = []     # (timestamp, wallet, balance) of balance replies seen lately
         self.verify_armed_until = 0.0
+        self.sms_outbox, self.modem_ready = [], False      # SMS waiting for the listener thread / phone connected & initialised
+        self.approval_codes, self.approval_sms_times = {}, []   # txn -> {code, exp, tries} (memory only) / send times
         self.flask_app = Flask(__name__)
 
         self.ip_bans = {}
@@ -1486,6 +1581,8 @@ class EWalletsPOSApp:
             "com_port": "AUTO",
             "serial_baud": "9600",
             "modem_driver": "AT",
+            "approval_sms_enabled": False,
+            "approval_owner_phone": "",
             "gammu_path": "gammu",
             "gammu_connection": "at",
             "serial_poll_sec": "3",
@@ -1519,6 +1616,7 @@ class EWalletsPOSApp:
             "auto_print_enabled": True,
             "print_on_review": True,
             "receipt_width": "32",
+            "receipt_style": "classic",
             "receipt_copies": "1",
             "receipt_cut": True,
             "receipt_shop_name": "E-WALLET PAYMENT",
@@ -2138,6 +2236,7 @@ class EWalletsPOSApp:
         self.receipt_cut_var = tk.BooleanVar(value=bool(self.settings.get("receipt_cut", True)))
         self.receipt_width_var = tk.StringVar(value=str(self.settings.get("receipt_width", "32")))
         self.receipt_copies_var = tk.StringVar(value=str(self.settings.get("receipt_copies", "1")))
+        self.receipt_style_var = tk.StringVar(value="ATM" if str(self.settings.get("receipt_style", "classic")).lower() == "atm" else "Classic")
 
         ttk.Checkbutton(sec_print, text="Auto-print receipt when payment arrives", variable=self.auto_print_var, command=self._refresh_receipt_preview).grid(row=0, column=0, columnspan=2, sticky="w", pady=3)
         ttk.Checkbutton(sec_print, text="Also print 'NEEDS REVIEW' receipts immediately (uncheck to print only verified)", variable=self.print_review_var, command=self._refresh_receipt_preview).grid(row=1, column=0, columnspan=2, sticky="w", pady=3)
@@ -2148,6 +2247,12 @@ class EWalletsPOSApp:
         width_box.grid(row=3, column=1, sticky="w", pady=6, padx=8)
         width_box.bind("<<ComboboxSelected>>", lambda e: self._refresh_receipt_preview())
         tk.Label(sec_print, text="(32 = 58mm thermal, 48 = 80mm thermal)", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).grid(row=3, column=2, sticky="w")
+
+        tk.Label(sec_print, text="Style:", bg=THEME["bg_card"], font=("Segoe UI", 10)).grid(row=5, column=0, sticky="w", pady=4)
+        style_box = ttk.Combobox(sec_print, textvariable=self.receipt_style_var, values=["Classic", "ATM"], state="readonly", width=12)
+        style_box.grid(row=5, column=1, sticky="w", pady=4, padx=8)
+        style_box.bind("<<ComboboxSelected>>", lambda e: self._refresh_receipt_preview())
+        tk.Label(sec_print, text="(ATM = dotted lines like a bank receipt; ignored when Custom Template is on)", bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).grid(row=5, column=2, sticky="w")
 
         tk.Label(sec_print, text="Copies:", bg=THEME["bg_card"], font=("Segoe UI", 10)).grid(row=4, column=0, sticky="w", pady=4)
         ttk.Combobox(sec_print, textvariable=self.receipt_copies_var, values=["1", "2"], state="readonly", width=12).grid(row=4, column=1, sticky="w", pady=4, padx=8)
@@ -2298,6 +2403,7 @@ class EWalletsPOSApp:
         if hasattr(self, "rcpt_shop_var"):
             return {
                 "receipt_width": self.receipt_width_var.get(),
+                "receipt_style": self.receipt_style_var.get().lower(),
                 "receipt_shop_name": self.rcpt_shop_var.get().strip() or "E-WALLET PAYMENT",
                 "receipt_subtitle": self.rcpt_sub_var.get().strip(),
                 "receipt_paid_banner": self.rcpt_paid_var.get().strip() or "--- PAID ---",
@@ -2337,7 +2443,26 @@ class EWalletsPOSApp:
         subtitle = str(c.get("receipt_subtitle", "")).strip()
         footer = str(c.get("receipt_footer", "")).strip()
 
-        if c.get("receipt_use_custom_template", False):
+        atm = str(c.get("receipt_style", "classic")).lower() == "atm" and not c.get("receipt_use_custom_template", False)
+        if atm:
+            divider = "-" * width
+            if not needs_review:
+                status_banner = "*** TRANSACTION SUCCESSFUL ***"       # shortcut: fixed text in ATM style, use the custom template to change it
+        if atm:
+            fields = [
+                ("receipt_show_wallet", "WALLET", wallet_name),
+                ("receipt_show_amount", "AMOUNT", f"{amount} EGP"),
+                ("receipt_show_sender", "FROM", disp_sender),
+                ("receipt_show_sender_name", "NAME", sender_name),
+                ("receipt_show_txn", "REF NO", raw_txn),
+                ("receipt_show_datetime", "DATE", date),
+                ("receipt_show_datetime", "TIME", time_str),
+            ]
+            body_text = "\n".join(
+                line for flag, label, value in fields if c.get(flag, True) and value
+                for line in atm_line(label, value, width)
+            )
+        elif c.get("receipt_use_custom_template", False):
             tpl = str(c.get("receipt_custom_template", DEFAULT_RECEIPT_TEMPLATE))
             tokens = {
                 "{shop_name}": shop_name,
@@ -2520,7 +2645,8 @@ class EWalletsPOSApp:
         self.com_entry = ttk.Combobox(serial_row, width=14, values=["AUTO", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6"])
         self.com_entry.set(self.settings.get("com_port", "AUTO"))
         self.com_entry.pack(side="left", padx=(0, 8))
-        ttk.Button(serial_row, text="🔄 Scan Ports", command=self.scan_com_ports).pack(side="left", padx=(0, 16))
+        ttk.Button(serial_row, text="🔄 Scan Ports", command=self.scan_com_ports).pack(side="left", padx=(0, 8))
+        ttk.Button(serial_row, text="🔍 Test phone", command=self.test_phone).pack(side="left", padx=(0, 16))
 
         tk.Label(serial_row, text="Baud:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
         self.baud_var = tk.StringVar(value=str(self.settings.get("serial_baud", "9600")))
@@ -2533,6 +2659,8 @@ class EWalletsPOSApp:
 
         drv_frame = tk.Frame(conn_frame, bg=THEME["bg_card"])
         drv_frame.grid(row=3, column=0, columnspan=4, sticky="w")
+        tk.Label(drv_frame, text="Quick start: plug the phone in, keep COM Port = AUTO, press Test phone. Use the Gammu driver only if the AT driver fails.",
+                 bg=THEME["bg_card"], fg=THEME["fg_secondary"], font=("Segoe UI", 8)).pack(anchor="w")
         drv_row = tk.Frame(drv_frame, bg=THEME["bg_card"])
         drv_row.pack(anchor="w", pady=(2, 4))
         tk.Label(drv_row, text="Modem driver:", bg=THEME["bg_card"]).pack(side="left", padx=(0, 4))
@@ -2678,6 +2806,18 @@ class EWalletsPOSApp:
         self.arm_duration_entry = ttk.Entry(arm_row, width=7)
         self.arm_duration_entry.insert(0, str(self.settings.get("arm_duration_sec", "180")))
         self.arm_duration_entry.pack(side="left", padx=6)
+
+        sms_row = tk.Frame(sec_fraud, bg=THEME["bg_card"])
+        sms_row.grid(row=10, column=0, columnspan=4, sticky="w", pady=3)
+        self.approval_sms_var = tk.BooleanVar(value=bool(self.settings.get("approval_sms_enabled", False)))
+        ttk.Checkbutton(
+            sms_row,
+            text="Approving a REVIEW payment needs a code SMS-ed to the owner's phone (only while the USB phone is connected). Owner number:",
+            variable=self.approval_sms_var,
+        ).pack(side="left")
+        self.owner_phone_entry = ttk.Entry(sms_row, width=16)
+        self.owner_phone_entry.insert(0, str(self.settings.get("approval_owner_phone", "")))
+        self.owner_phone_entry.pack(side="left", padx=6)
 
         self.track_ledger_var = tk.BooleanVar(value=bool(self.settings.get("track_ledger_balance", True)))
         ttk.Checkbutton(
@@ -3138,6 +3278,21 @@ class EWalletsPOSApp:
         except Exception:
             pass
 
+    def test_phone(self):
+        if self.is_running:
+            messagebox.showinfo("Test phone", "Press Stop first: the running system is using the phone.")
+            return
+        if str(self.modem_driver_var.get()).upper() == "GAMMU":
+            messagebox.showinfo("Test phone", "Test phone checks the AT driver only. Switch Modem driver to AT to test.")
+            return
+        cfg = {"com_port": self.com_entry.get().strip().upper() or "AUTO", "serial_baud": self.baud_var.get().strip() or "9600"}
+
+        def work():
+            lines = run_phone_test(cfg)
+            logger.info("Test phone: " + " | ".join(lines))
+            self.root.after(0, messagebox.showinfo, "Test phone", "\n".join(lines))
+        threading.Thread(target=work, daemon=True).start()
+
     def scan_com_ports(self):
         ports = []
         try:
@@ -3221,6 +3376,10 @@ class EWalletsPOSApp:
                 except ValueError:
                     raw_pid = "0202"
 
+            if self.approval_sms_var.get() and not valid_sms(self.owner_phone_entry.get().strip(), "x"):
+                messagebox.showerror("Owner phone", "Enter the owner's phone number with country code, digits only (example: +201012345678).")
+                return False
+
             sel_printer_label = self.win_printer_var.get() if hasattr(self, "win_printer_var") else ""
             sel_printer_name = getattr(self, "_win_printer_map", {}).get(sel_printer_label, self.settings.get("printer_name", ""))
             if pmode == "windows" and not sel_printer_name:
@@ -3262,6 +3421,8 @@ class EWalletsPOSApp:
                 "auto_approve_max": self.auto_max_entry.get().strip() or "1000",
                 "balance_verify_enabled": self.verify_enabled_var.get(),
                 "verify_require_arm": self.verify_arm_var.get(),
+                "approval_sms_enabled": self.approval_sms_var.get(),
+                "approval_owner_phone": self.owner_phone_entry.get().strip(),
                 "arm_duration_sec": self.arm_duration_entry.get().strip() or "180",
                 "notifications_enabled": self.notifications_var.get(),
                 "sheets_enabled": self.sheets_enabled_var.get(),
@@ -3603,6 +3764,68 @@ class EWalletsPOSApp:
             done.append((tid, rec))
         return done
 
+    def _approval_sms_active(self):
+        """SMS code is required only when enabled, the owner number is valid and the phone is connected right now."""
+        if not self.settings.get("approval_sms_enabled", False):
+            return False
+        if not valid_sms(self.settings.get("approval_owner_phone", ""), "x"):
+            return False
+        if not self.modem_ready:
+            logger.warning("Approval SMS is enabled but the phone is not connected: using the normal confirmation.")
+            return False
+        return True
+
+    def _confirm_approval_code(self, wallet, amount, txn_id):
+        """Second factor: a one-time code goes by SMS to the owner's phone and the cashier must type it.
+        The code lives in memory only, is bound to this transaction, expires and allows a few tries."""
+        now = time.time()
+        with self.state_lock:
+            rec = self.approval_codes.get(txn_id)
+            if rec is None or rec["exp"] < now:
+                self.approval_sms_times = [t for t in self.approval_sms_times if now - t < 3600]
+                if len(self.approval_sms_times) >= MAX_APPROVAL_SMS_PER_HOUR:
+                    rec = None
+                else:
+                    code = f"{secrets.randbelow(10 ** 6):06d}"
+                    rec = self.approval_codes[txn_id] = {"code": code, "exp": now + APPROVAL_CODE_TTL_SEC, "tries": 0}
+                    self.approval_sms_times.append(now)
+                    text = re.sub(r"[^ -~]", "?", f"POS approve {code}: {amount} EGP {wallet} txn ..{str(txn_id)[-4:]}")[:160]
+                    self.sms_outbox.append((str(self.settings["approval_owner_phone"]), text))
+                    logger.info(f"Approval code SMS queued for {txn_id}.")
+        if rec is None:
+            messagebox.showerror("Too many codes", "Too many approval codes were requested this hour. Try again later.")
+            return False
+        entered = simpledialog.askstring(
+            "Owner approval code",
+            f"A code was sent by SMS to the owner's phone.\nEnter it to approve {amount} EGP ({wallet}):",
+            parent=self.root,
+        )
+        if entered is None:
+            return False
+        with self.state_lock:
+            rec = self.approval_codes.get(txn_id)
+            if rec and rec["exp"] >= time.time() and hmac.compare_digest(entered.strip().encode("utf-8"), rec["code"].encode("ascii")):
+                del self.approval_codes[txn_id]
+                return True
+            if rec:
+                rec["tries"] += 1
+                if rec["tries"] >= APPROVAL_CODE_TRIES:
+                    del self.approval_codes[txn_id]
+        messagebox.showerror("Wrong code", "The code is wrong or expired. Nothing was approved.")
+        return False
+
+    def _drain_outbox(self, send):
+        """Called by the listener thread (which owns the phone): send every queued SMS with send(number, text)."""
+        with self.state_lock:
+            batch, self.sms_outbox = self.sms_outbox, []
+        for number, text in batch:
+            try:
+                ok = send(number, text)
+            except Exception as e:
+                ok = False
+                logger.error(f"SMS send error: {e}")
+            logger.info("Approval SMS sent." if ok else f"Approval SMS to {mask_phone(number)} FAILED.")   # the code itself is never logged
+
     def approve_selected(self):
         selected_item = self.tree.selection()
         if not selected_item:
@@ -3629,6 +3852,8 @@ class EWalletsPOSApp:
         if self.settings.get("auto_approve_enabled", True):
             prompt += "\n\n(Following chained transactions within the auto-approve limit will be approved automatically.)"
         if not messagebox.askyesno("Approve", prompt):
+            return
+        if self._approval_sms_active() and not self._confirm_approval_code(wallet, amount, txn_id):
             return
 
         new_status = "OK (Approved)"
@@ -4202,6 +4427,8 @@ class EWalletsPOSApp:
                     rc, output = _run_gammu(exe, cfg_path, ["getallsms"])
                     if rc != 0:
                         raise RuntimeError(f"gammu exited with code {rc}: {output.strip()[:300]}")
+                    self.modem_ready = True
+                    self._drain_outbox(lambda n, t: valid_sms(n, t) and _run_gammu(exe, cfg_path, ["sendsms", "TEXT", n, "-text", t])[0] == 0)
                     messages = parse_gammu_sms(output)
                     if not messages and output.strip():
                         logger.warning("Gammu output not recognised (empty inbox or unknown layout): %r", output[:500])
@@ -4224,6 +4451,7 @@ class EWalletsPOSApp:
                     stop_event.wait(retry_delay)
                     retry_delay = min(retry_delay * 2, 60)
             finally:
+                self.modem_ready = False
                 if cfg_path:
                     try:
                         os.remove(cfg_path)
@@ -4264,8 +4492,10 @@ class EWalletsPOSApp:
                 logger.info(f"Serial connection established. Message storages: {storage_cmds or 'modem default'}")
                 retry_delay = 5
                 poll_no = 0
+                self.modem_ready = True
 
                 while self.is_running and not stop_event.is_set():
+                    self._drain_outbox(lambda n, t: send_sms_at(ser, n, t, stop_event))
                     if storage_cmds:
                         # one storage per poll, alternating SIM / phone memory
                         at_exchange(ser, storage_cmds[poll_no % len(storage_cmds)], stop_event, 1.5)
@@ -4340,6 +4570,7 @@ class EWalletsPOSApp:
                     stop_event.wait(retry_delay)
                     retry_delay = min(retry_delay * 2, 60)
             finally:
+                self.modem_ready = False
                 if ser is not None:
                     try:
                         ser.close()

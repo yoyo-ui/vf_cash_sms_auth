@@ -1104,3 +1104,203 @@ def test_gammu_rejects_config_injection_in_settings(make_app, pos):
     app = make_app(modem_driver="gammu", com_port="COM5", gammu_connection="at\nport = evil")
     calls = _run_gammu_listener(app, pos, [GAMMU_OUT], seconds=0.3)
     assert calls == []                                          # gammu is never started with a tampered config
+
+
+# ---------------------------------------------------------------- ATM-style receipt
+def _atm_parts(app, needs_review=False, **cfg):
+    base = {"receipt_style": "atm", "receipt_width": "32", "receipt_mask_sender": True}
+    base.update(cfg)
+    return app.format_receipt_parts("VF-CASH", "500.00", "01012345678", "VF-CASH_026220926318",
+                                    "2026-12-12", "18:30:00", needs_review, sender_name="Ahmed", cfg=base)
+
+
+def test_atm_receipt_lines_are_dot_leaded_and_fit_the_paper(make_app):
+    parts = _atm_parts(make_app())
+    lines = parts["body_text"].splitlines()
+    assert lines and all(len(line) <= 32 for line in lines)
+    amount = next(l for l in lines if l.startswith("AMOUNT"))
+    assert amount.endswith("500.00 EGP") and ".." in amount and len(amount) == 32
+    assert any(l.startswith("FROM") and "010****5678" in l for l in lines)      # phone masked like the classic receipt
+    assert parts["divider"] == "-" * 32
+    assert "TRANSACTION SUCCESSFUL" in parts["status_banner"]
+
+
+def test_atm_receipt_review_banner_and_hidden_fields_and_long_values(make_app):
+    app = make_app()
+    parts = _atm_parts(app, needs_review=True, receipt_show_amount=False, receipt_width="24")
+    assert "NEEDS REVIEW" in parts["status_banner"] and "SUCCESSFUL" not in parts["status_banner"]
+    body = parts["body_text"]
+    assert "AMOUNT" not in body and all(len(l) <= 24 for l in body.splitlines())
+    assert "026220926318" in body                                    # a value longer than its line is wrapped, never cut
+
+
+def test_classic_receipt_is_unchanged_by_default(make_app):
+    parts = make_app().format_receipt_parts("VF-CASH", "5", "010", "T_1", "d", "t", False, cfg={})
+    assert parts["body_text"].startswith("Wallet  : VF-CASH") and "PAID" in parts["status_banner"]
+
+
+# ---------------------------------------------------------------- Test phone (non-destructive modem diagnosis)
+def _diag_modem(log, storages=None, ati="Nokia 2690", at_ok=True):
+    storages = {"SM": (3, 30)} if storages is None else storages
+
+    class Diag:
+        def __init__(self, *a, **k): self.out = b""
+        def write(self, b):
+            cmd = b.decode("ascii").strip(); log.append(cmd)
+            if not at_ok:
+                return
+            if cmd.startswith("AT+CPMS="):
+                st = cmd.split('"')[1]
+                u, t = storages.get(st, (None, None))
+                self.out += (f"\r\n+CPMS: {u},{t},{u},{t},{u},{t}\r\n\r\nOK\r\n".encode() if u is not None else b"\r\nERROR\r\n")
+            elif cmd == "ATI":
+                self.out += f"\r\n{ati}\r\n\r\nOK\r\n".encode()
+            else:
+                self.out += b"\r\nOK\r\n"
+        def read_all(self):
+            o, self.out = self.out, b""
+            return o
+        def close(self): pass
+    return Diag
+
+
+def test_phone_test_reports_model_and_message_counts_without_reading_messages(pos):
+    log = []
+    pos.serial.Serial = _diag_modem(log)
+    pos._list_serial_ports = lambda: _ports(("COM5", "Nokia 2690 USB Modem"))
+    lines = pos.run_phone_test({"com_port": "AUTO", "serial_baud": "9600"})
+    text = "\n".join(lines)
+    assert "COM5" in text and "Nokia 2690" in text and "3 of 30" in text
+    assert not any(c.startswith(("AT+CMGL", "AT+CMGR", "AT+CMGD")) for c in log)   # must never consume or delete SMS
+
+
+def test_phone_test_explains_failures(pos):
+    pos._list_serial_ports = lambda: _ports(("COM1", "Communications Port"))
+    pos.serial.Serial = _diag_modem([], at_ok=False)
+    assert "plug" in "\n".join(pos.run_phone_test({"com_port": "AUTO", "serial_baud": "9600"})).lower()
+    pos.serial.Serial = _diag_modem([], at_ok=False)
+    assert "not answer" in "\n".join(pos.run_phone_test({"com_port": "COM9", "serial_baud": "9600"})).lower()
+
+
+def test_phone_test_warns_when_no_storage_is_accepted(pos):
+    pos.serial.Serial = _diag_modem([], storages={})
+    text = "\n".join(pos.run_phone_test({"com_port": "COM5", "serial_baud": "9600"}))
+    assert "storage" in text.lower() and "SM" in text
+
+
+# ---------------------------------------------------------------- SMS approval code (second channel to the owner)
+class SmsModem:
+    """AT modem that supports AT+CMGS (answers '>' to the command, '+CMGS/OK' after Ctrl-Z)."""
+    def __init__(self, log, prompt=True):
+        self.log, self.out, self.prompt = log, b"", prompt
+    def write(self, b):
+        self.log.append(b)
+        if b.startswith(b"AT+CMGS="):
+            self.out += b"\r\n> " if self.prompt else b"\r\nERROR\r\n"
+        elif b.endswith(b"\x1a"):
+            self.out += b"\r\n+CMGS: 7\r\n\r\nOK\r\n"
+        else:
+            self.out += b"\r\nOK\r\n"
+    def read_all(self):
+        o, self.out = self.out, b""
+        return o
+
+
+def test_send_sms_at_follows_the_cmgs_handshake(pos):
+    log = []
+    assert pos.send_sms_at(SmsModem(log), "+201000000000", "POS approve 123456: 100 EGP") is True
+    assert log == [b'AT+CMGS="+201000000000"\r', b"POS approve 123456: 100 EGP\x1a"]
+
+
+def test_send_sms_at_refuses_unsafe_input_and_cancels_without_prompt(pos):
+    for number, text in [('+20100"\r', "x"), ("abc", "x"), ("+201000000000", "café"), ("+201000000000", "a\x1ab"), ("+201000000000", "")]:
+        log = []
+        assert pos.send_sms_at(SmsModem(log), number, text) is False and log == []
+    log = []
+    assert pos.send_sms_at(SmsModem(log, prompt=False), "+201000000000", "hello") is False
+    assert log == [b'AT+CMGS="+201000000000"\r']                       # nothing is typed when the modem gave no '>' prompt
+
+
+def _sms_app(make_app, **kw):
+    app = make_app(approval_sms_enabled=True, approval_owner_phone="+201000000000", auto_approve_enabled=False, **kw)
+    app.modem_ready = True
+    _review_chain(app)
+    return app
+
+
+def _code_of(app):
+    import re
+    return re.search(r"approve (\d{6})", app.sms_outbox[-1][1]).group(1)
+
+
+def _click_with(app, pos, answer):
+    """Approve the first REVIEW row; `answer(app)` gives what the cashier types in the code dialog."""
+    asked = []
+    pos.simpledialog.askstring = lambda *a, **k: (asked.append(1), answer(app))[1]
+    approve(app, "111111112")
+    return asked
+
+
+def test_sms_code_approves_with_the_right_code_and_queues_one_sms(make_app, pos):
+    app = _sms_app(make_app)
+    _click_with(app, pos, _code_of)
+    assert statuses(app)["2"] == "OK (Approved)"
+    assert len(app.sms_outbox) == 1 and app.sms_outbox[0][0] == "+201000000000"
+    assert "100" in app.sms_outbox[0][1] and "VF-CASH" in app.sms_outbox[0][1]
+
+
+def test_wrong_code_approves_nothing_and_three_misses_burn_the_code(make_app, pos, monkeypatch):
+    app = _sms_app(make_app)
+    codes = iter([111111, 222222])
+    monkeypatch.setattr(pos.secrets, "randbelow", lambda n: next(codes))
+    for _ in range(3):
+        _click_with(app, pos, lambda a: "000000")
+    assert "NEEDS REVIEW" in statuses(app)["2"].upper() or "REVIEW" in statuses(app)["2"].upper()
+    assert len(app.sms_outbox) == 1                                     # the same code was kept for the 3 tries
+    _click_with(app, pos, lambda a: "111111")                           # the burnt code no longer works
+    assert "REVIEW" in statuses(app)["2"].upper() and len(app.sms_outbox) == 2
+    _click_with(app, pos, lambda a: "222222")                           # the fresh code does
+    assert statuses(app)["2"] == "OK (Approved)"
+
+
+def test_expired_code_is_replaced(make_app, pos, monkeypatch):
+    app = _sms_app(make_app)
+    codes = iter([111111, 222222])
+    monkeypatch.setattr(pos.secrets, "randbelow", lambda n: next(codes))
+    _click_with(app, pos, lambda a: None)                               # cashier cancels the dialog
+    assert "REVIEW" in statuses(app)["2"].upper()
+    next(iter(app.approval_codes.values()))["exp"] = time.time() - 1
+    _click_with(app, pos, lambda a: "111111")
+    assert "REVIEW" in statuses(app)["2"].upper() and len(app.sms_outbox) == 2
+
+
+def test_hourly_sms_cap_blocks_approval(make_app, pos):
+    app = _sms_app(make_app)
+    app.approval_sms_times = [time.time()] * pos.MAX_APPROVAL_SMS_PER_HOUR
+    asked = _click_with(app, pos, _code_of)
+    assert asked == [] and app.sms_outbox == [] and "REVIEW" in statuses(app)["2"].upper()
+
+
+def test_without_modem_the_old_confirmation_is_used(make_app, pos):
+    app = _sms_app(make_app)
+    app.modem_ready = False
+    asked = _click_with(app, pos, lambda a: "x")
+    assert asked == [] and app.sms_outbox == [] and statuses(app)["2"] == "OK (Approved)"
+
+
+def test_listener_sends_queued_sms_and_tracks_modem_ready(make_app, pos):
+    app = make_app()
+    app.sms_outbox = [("+201000000000", "POS approve 123456: 100 EGP")]
+    log, seen_ready = [], []
+
+    class Modem(SmsModem):
+        def __init__(self, *a, **k):
+            super().__init__(log)
+        def read_all(self):
+            seen_ready.append(app.modem_ready)
+            return super().read_all()
+        def close(self): pass
+    pos.serial.Serial = Modem
+    _run_listener(app, 0.5)
+    assert b'AT+CMGS="+201000000000"\r' in log and b"POS approve 123456: 100 EGP\x1a" in log
+    assert app.sms_outbox == [] and True in seen_ready and app.modem_ready is False
