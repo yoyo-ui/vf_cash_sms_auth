@@ -409,13 +409,60 @@ def ussd_balance(ser, pin, stop_event=None, timeout=30):
         _wait_for(ser, r"(?m)^OK", min(2, timeout), stop_event)
 
 
+def write_gammurc(port, connection):
+    """Temp gammu config for one run (the caller deletes it). Values come from settings, so they are validated first."""
+    if not re.fullmatch(r"[A-Za-z0-9._\\-]+", str(port)) or not re.fullmatch(r"[A-Za-z0-9_]+", str(connection)):
+        raise RuntimeError("Invalid COM port or Gammu connection name in settings.")
+    fd, path = tempfile.mkstemp(suffix=".gammurc")
+    with os.fdopen(fd, "w", encoding="ascii") as cfg:
+        cfg.write(f"[gammu]\nport = {str(port).lower()}:\nconnection = {connection}\n")
+    return path
+
+
+def _gammu_phone_test(settings, baud):
+    """Test phone for the Gammu driver: `identify` + `getsmsfolders` only (no message is listed, read or deleted)."""
+    exe = str(settings.get("gammu_path", "") or "gammu").strip()
+    port = str(settings.get("com_port", "AUTO")).strip()
+    out = []
+    if port.upper() in ("", "AUTO"):
+        port = find_modem_port(baud)
+        if not port:
+            return ["No COM port answered like a phone.", describe_phone_state()[1]]
+        out.append(f"Found the phone on {port}.")
+    cfg = None
+    try:
+        cfg = write_gammurc(port, str(settings.get("gammu_connection", "") or "at").strip())
+        rc, ident = _run_gammu(exe, cfg, ["identify"], timeout=30)
+        if rc != 0:
+            return out + [f"Gammu could not talk to the phone: {ident.strip()[:200]}", describe_phone_state()[1]]
+        shown = [l.strip() for l in ident.splitlines() if re.match(r"\s*(Manufacturer|Model|Firmware)\b", l)]   # IMEI / IMSI stay hidden
+        out += shown or ["Gammu answered (no model line)."]
+        rc, folders = _run_gammu(exe, cfg, ["getsmsfolders"], timeout=30)
+        n = len(re.findall(r"(?m)^\s*\d+\.\s", folders)) if rc == 0 else 0
+        out.append(f"Phone has {n} SMS folders." if n else "Gammu could not list the SMS folders.")
+        out.append("OK: Gammu works with this phone." if n else "Problem: Gammu connects but sees no SMS folder.")
+    except FileNotFoundError:
+        out.append(f"Could not run '{exe}'. Set the gammu.exe path in Settings (Modem driver row).")
+    except Exception as e:
+        out.append(f"Gammu test failed: {e}")
+    finally:
+        if cfg:
+            try:
+                os.remove(cfg)
+            except OSError:
+                pass
+    return out
+
+
 def run_phone_test(settings):
     """Plain-words check of the USB phone for the Settings page. It only COUNTS stored messages:
-    listing, reading or deleting would mark payments as read and lose them. Tests the AT driver only."""
+    listing, reading or deleting would mark payments as read and lose them."""
     try:
         baud = int(settings.get("serial_baud", 9600))
     except (TypeError, ValueError):
         baud = 9600
+    if str(settings.get("modem_driver", "AT")).upper() == "GAMMU":
+        return _gammu_phone_test(settings, baud)
     out = []
     port = str(settings.get("com_port", "AUTO")).strip()
     if port.upper() in ("", "AUTO"):
@@ -3384,10 +3431,9 @@ class EWalletsPOSApp:
         if self.is_running:
             messagebox.showinfo("Test phone", "Press Stop first: the running system is using the phone.")
             return
-        if str(self.modem_driver_var.get()).upper() == "GAMMU":
-            messagebox.showinfo("Test phone", "Test phone checks the AT driver only. Switch Modem driver to AT to test.")
-            return
-        cfg = {"com_port": self.com_entry.get().strip().upper() or "AUTO", "serial_baud": self.baud_var.get().strip() or "9600"}
+        cfg = {"com_port": self.com_entry.get().strip().upper() or "AUTO", "serial_baud": self.baud_var.get().strip() or "9600",
+               "modem_driver": self.modem_driver_var.get(), "gammu_path": self.gammu_path_entry.get().strip() or "gammu",
+               "gammu_connection": self.gammu_conn_entry.get().strip() or "at"}
 
         def work():
             lines = run_phone_test(cfg)
@@ -4577,11 +4623,7 @@ class EWalletsPOSApp:
                     if not port:
                         raise RuntimeError("AUTO: no COM port answered AT with OK - is the phone plugged in and in modem mode?")
                     logger.info(f"AUTO detected the modem on {port}.")
-                if not re.fullmatch(r"[A-Za-z0-9._\\-]+", port) or not re.fullmatch(r"[A-Za-z0-9_]+", connection):
-                    raise RuntimeError("Invalid COM port or Gammu connection name in settings.")
-                fd, cfg_path = tempfile.mkstemp(suffix=".gammurc")
-                with os.fdopen(fd, "w", encoding="ascii") as cfg:
-                    cfg.write(f"[gammu]\nport = {port.lower()}:\nconnection = {connection}\n")
+                cfg_path = write_gammurc(port, connection)
                 retry_delay = 5
 
                 while self.is_running and not stop_event.is_set():

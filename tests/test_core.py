@@ -1405,3 +1405,40 @@ def test_check_balance_needs_a_running_phone_and_a_valid_pin(make_app, pos):
     app.modem_ready = True
     app.check_balance_ussd()
     assert asked == [1] and app.modem_jobs == []                 # bad PIN: nothing queued
+
+
+# ---------------------------------------------------------------- Test phone with the Gammu driver
+GAMMU_IDENTIFY = ("Manufacturer  : Nokia\r\nModel         : 2690 (RM-635)\r\nFirmware      : V 07.10\r\n"
+                  "IMEI          : 356938035643809\r\nSIM IMSI      : 602010000000000\r\n")
+GAMMU_FOLDERS = '1. "Inbox", SIM memory, Inbox folder\r\n2. "Inbox", phone memory, Inbox folder\r\n'
+
+
+def _gammu_test(pos, results, settings=None):
+    calls = []
+
+    def fake(exe, cfg, args, timeout=60):
+        calls.append(list(args))
+        r = results[args[0]]
+        if isinstance(r, Exception):
+            raise r
+        return r
+    pos._run_gammu = fake
+    cfg = {"modem_driver": "Gammu", "com_port": "COM5", "gammu_path": "gammu.exe", "gammu_connection": "at", "serial_baud": "9600"}
+    cfg.update(settings or {})
+    return pos.run_phone_test(cfg), calls
+
+
+def test_gammu_phone_test_shows_model_and_folders_but_not_imei_and_reads_nothing(pos):
+    lines, calls = _gammu_test(pos, {"identify": (0, GAMMU_IDENTIFY), "getsmsfolders": (0, GAMMU_FOLDERS)})
+    text = "\n".join(lines)
+    assert "Nokia" in text and "2690" in text and "2 SMS folders" in text
+    assert "356938035643809" not in text and "602010000000000" not in text      # identifiers stay out of the dialog
+    assert [c[0] for c in calls] == ["identify", "getsmsfolders"]                # never getallsms/deletesms
+
+
+def test_gammu_phone_test_explains_missing_exe_and_failures(pos):
+    lines, _ = _gammu_test(pos, {"identify": FileNotFoundError("gammu.exe")})
+    assert "gammu.exe" in "\n".join(lines) and "path" in "\n".join(lines).lower()
+    lines, _ = _gammu_test(pos, {"identify": (1, "Error opening device")})
+    text = "\n".join(lines)
+    assert "Error opening device" in text and "PC Suite" in text
