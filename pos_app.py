@@ -473,6 +473,9 @@ def _gammu_phone_test(settings, baud):
         return out + [f"Could not run '{exe}'. Set the gammu.exe path in Settings (Modem driver row)."]
     except Exception as e:
         return out + [f"Gammu test failed: {e}"]
+    if any("already opened" in l for l in out):
+        out.append(f"{detected[0] or port} is busy: another program holds it. Close Nokia PC Suite / Nokia Suite / Ovi Suite, any other copy of this "
+                   "app and gammu.exe (check Task Manager > Processes), then unplug the phone, plug it back in and press Test phone again.")
     state = describe_phone_state()[1]
     return out + [state] + ([] if PHONE_HELP in state else [PHONE_HELP])
 

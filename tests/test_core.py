@@ -1444,6 +1444,12 @@ def test_gammu_phone_test_explains_missing_exe_and_failures(pos):
     assert "Error opening device" in text and "PC Suite" in text
 
 
+def test_gammu_phone_test_names_the_busy_port_and_what_to_close(pos):
+    _by_connection(pos, {("at", "identify"): (1, "Error opening device, it is already opened by another app.")})
+    text = "\n".join(pos.run_phone_test({"modem_driver": "Gammu", "com_port": "COM4", "gammu_path": "g.exe", "gammu_connection": "at"}))
+    assert "COM4 is busy" in text and "Task Manager" in text and "unplug" in text.lower()
+
+
 # ---------------------------------------------------------------- Gammu: try the Nokia protocols (dku2...) automatically
 def _by_connection(pos, table):
     """Fake gammu: table[(connection, command)] -> (rc, text). Records the connections that were tried."""
