@@ -163,7 +163,7 @@ def main(argv):
             continue
         if hits:
             bad += 1
-            print(f"FLAGGED {os.path.relpath(f)}")
+            print(f"FLAGGED {f}")
             for h in hits:
                 print(f"    {h}")
     print(f"{'FAIL' if bad else 'OK'}: {bad} file(s) import something Windows 7 does not have")
