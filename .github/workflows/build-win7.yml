@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - win7-probe
   pull_request:
     branches:
       - main
@@ -26,12 +27,17 @@ jobs:
         python -m pip install --upgrade "pip<25.1"
         # Pinned versions (python-escpos@master now needs setuptools>=77, which Python 3.8 cannot get)
         pip install -r requirements-dev.txt
-        pip install cryptography
         
     - name: Build with PyInstaller (Standalone)
       run: |
         pyinstaller --onefile --noconsole --name "POS_App_Standalone" --hidden-import="escpos" --hidden-import="escpos.printer" --hidden-import="cryptography" --hidden-import="gspread" --hidden-import="oauth2client" --hidden-import="flask" --hidden-import="werkzeug" --collect-all escpos --collect-all cryptography --collect-all gspread --collect-all oauth2client pos_app.py
         
+    - name: Windows 7 import check (fails if a bundled DLL needs APIs Windows 7 lacks)
+      shell: bash
+      # ucrtbase.dll: the runner's Windows 11 copy is bundled, but the app started on a real Windows 7 PC with it (a traceback from
+      # pos_app.py proves python38.dll and the CRT loaded), so it is only a known note.
+      run: python tools/win7_scan.py --allow ucrtbase.dll dist/POS_App_Standalone.exe
+
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:

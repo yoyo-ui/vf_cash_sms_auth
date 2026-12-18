@@ -41,3 +41,13 @@ def test_non_pe_files_are_ignored(tmp_path):
 def test_delay_load_imports_are_reported_but_marked():
     hits = w.flag_imports([("kernel32.dll", "WaitOnAddress", "delay")])
     assert hits == ["delay-load: kernel32.dll!WaitOnAddress"]
+
+
+def test_main_fails_on_static_hits_unless_the_file_is_allowed(tmp_path, monkeypatch, capsys):
+    bad = tmp_path / "evil.pyd"
+    bad.write_bytes(b"x")
+    monkeypatch.setattr(w, "read_imports", lambda f: [("bcryptprimitives.dll", "ProcessPrng", "static")])
+    assert w.main([str(tmp_path)]) == 1
+    assert w.main(["--allow", "EVIL.pyd", str(tmp_path)]) == 0           # allow-list matches the file name, any case
+    monkeypatch.setattr(w, "read_imports", lambda f: [("kernel32.dll", "WaitOnAddress", "delay")])
+    assert w.main([str(tmp_path)]) == 0                                  # delay-load alone does not fail the gate

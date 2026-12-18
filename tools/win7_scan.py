@@ -4,8 +4,8 @@ Why static: Wine implements every modern Windows API, so it can never reproduce 
 not be found". Reading the import tables does, as long as DENY_* below is complete (it is a known-bad list, not
 proof of compatibility: a clean scan lowers the risk, only a real Windows 7 PC removes it).
 
-    python tools/win7_scan.py PATH [PATH ...]   # files, folders, or a PyInstaller one-file .exe (needs PyInstaller)
-Exit code 1 when something is flagged.
+    python tools/win7_scan.py [--allow NAME ...] PATH [PATH ...]   # files, folders, or a PyInstaller one-file .exe
+Exit code 1 when a file (not in --allow, matched by file name) statically imports something Windows 7 lacks.
 """
 import os
 import struct
@@ -143,6 +143,11 @@ def extract_onefile(exe, dest):
 
 def main(argv):
     import tempfile
+    argv, allow = list(argv), set()
+    while "--allow" in argv:
+        i = argv.index("--allow")
+        allow.add(argv[i + 1].lower())
+        del argv[i:i + 2]
     paths, temp = [], None
     for a in argv:
         if a.lower().endswith(".exe") and os.path.isfile(a):
@@ -163,8 +168,9 @@ def main(argv):
             continue
         if hits:
             hard = any(not h.startswith("delay-load: ") for h in hits)
-            bad += hard
-            print(f"{'FLAGGED' if hard else 'note (delay-load only)'} {f}")
+            allowed = os.path.basename(f).lower() in allow
+            bad += hard and not allowed
+            print(f"{'FLAGGED' if hard and not allowed else 'note (allowed)' if allowed else 'note (delay-load only)'} {f}")
             for h in hits:
                 print(f"    {h}")
     print(f"{'FAIL' if bad else 'OK'}: {bad} file(s) statically import something Windows 7 does not have")
