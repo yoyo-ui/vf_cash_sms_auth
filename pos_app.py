@@ -469,6 +469,8 @@ def _gammu_phone_test(settings, baud):
                 return out + shown + [f"Phone has {n} SMS folders.",
                                       f"OK: Gammu works with Connection = {conn}. Type it in the Connection box and press Save."]
             out.append(f"Connection {conn}: " + ("connected but no SMS folder" if shown else "failed") + f" ({err})")
+            if "already opened" in err:
+                break   # the port is held by another program: the other connections would only wait and fail the same way
     except FileNotFoundError:
         return out + [f"Could not run '{exe}'. Set the gammu.exe path in Settings (Modem driver row)."]
     except Exception as e:
@@ -3460,6 +3462,9 @@ class EWalletsPOSApp:
         cfg = {"com_port": self.com_entry.get().strip().upper() or "AUTO", "serial_baud": self.baud_var.get().strip() or "9600",
                "modem_driver": self.modem_driver_var.get(), "gammu_path": self.gammu_path_entry.get().strip() or "gammu",
                "gammu_connection": self.gammu_conn_entry.get().strip() or "at"}
+
+        if hasattr(self, "settings_feedback_lbl"):
+            self.settings_feedback_lbl.config(text="Testing the phone... this can take up to a minute.", fg=THEME["warning_fg"])
 
         def work():
             lines = run_phone_test(cfg)
