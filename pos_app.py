@@ -368,7 +368,7 @@ HELP_TEXT = """HELP / مساعدة
 
 5) لو مفيش رسايل بتتقرا / If no SMS is read
  - Test phone → ابعتلي النتيجة. / Run Test phone and send the result.
- - لو فشل AT جرّب Modem driver = Gammu (محتاج gammu.exe).
+ - لو فشل AT جرّب Modem driver = Gammu (محتاج gammu.exe)، واضغط Test phone: بيجرب أنواع الاتصال (منها بروتوكول نوكيا dku2) ويكتب الصح في خانة Connection، اضغط Save بعدها.
  - ملف pos_system.log جنب البرنامج فيه التفاصيل. / pos_system.log next to the program has the details.
 """
 
@@ -419,39 +419,62 @@ def write_gammurc(port, connection):
     return path
 
 
-def _gammu_phone_test(settings, baud):
-    """Test phone for the Gammu driver: `identify` + `getsmsfolders` only (no message is listed, read or deleted)."""
-    exe = str(settings.get("gammu_path", "") or "gammu").strip()
-    port = str(settings.get("com_port", "AUTO")).strip()
-    out = []
-    if port.upper() in ("", "AUTO"):
-        port = find_modem_port(baud)
-        if not port:
-            return ["No COM port answered like a phone.", describe_phone_state()[1]]
-        out.append(f"Found the phone on {port}.")
-    cfg = None
+GAMMU_CONNECTIONS = ("dku2", "at115200", "dku2at", "dku5")   # tried after the configured one; dku2 = Nokia's own USB protocol
+
+
+def _gammu_try(exe, port, connection):
+    """One connection attempt: (model_lines, sms_folder_count, error_text). Never lists, reads or deletes a message."""
+    cfg = write_gammurc(port, connection)
     try:
-        cfg = write_gammurc(port, str(settings.get("gammu_connection", "") or "at").strip())
-        rc, ident = _run_gammu(exe, cfg, ["identify"], timeout=30)
+        rc, ident = _run_gammu(exe, cfg, ["identify"], timeout=20)
         if rc != 0:
-            return out + [f"Gammu could not talk to the phone: {ident.strip()[:200]}", describe_phone_state()[1]]
+            return [], 0, ident.strip()[:120] or f"exit code {rc}"
         shown = [l.strip() for l in ident.splitlines() if re.match(r"\s*(Manufacturer|Model|Firmware)\b", l)]   # IMEI / IMSI stay hidden
-        out += shown or ["Gammu answered (no model line)."]
-        rc, folders = _run_gammu(exe, cfg, ["getsmsfolders"], timeout=30)
+        rc, folders = _run_gammu(exe, cfg, ["getsmsfolders"], timeout=20)
         n = len(re.findall(r"(?m)^\s*\d+\.\s", folders)) if rc == 0 else 0
-        out.append(f"Phone has {n} SMS folders." if n else "Gammu could not list the SMS folders.")
-        out.append("OK: Gammu works with this phone." if n else "Problem: Gammu connects but sees no SMS folder.")
-    except FileNotFoundError:
-        out.append(f"Could not run '{exe}'. Set the gammu.exe path in Settings (Modem driver row).")
-    except Exception as e:
-        out.append(f"Gammu test failed: {e}")
+        return shown, n, "" if n else (folders.strip()[:120] or f"exit code {rc}")
+    except subprocess.TimeoutExpired:
+        return [], 0, "timed out"
     finally:
-        if cfg:
-            try:
-                os.remove(cfg)
-            except OSError:
-                pass
-    return out
+        try:
+            os.remove(cfg)
+        except OSError:
+            pass
+
+
+def _gammu_phone_test(settings, baud):
+    """Test phone for the Gammu driver: tries the configured connection, then the Nokia ones, until one lists SMS folders."""
+    exe = str(settings.get("gammu_path", "") or "gammu").strip()
+    configured = str(settings.get("gammu_connection", "") or "at").strip()
+    out, port = [], str(settings.get("com_port", "AUTO")).strip()
+    detected = [None]
+
+    def com_port():
+        if port.upper() not in ("", "AUTO"):
+            return port
+        if detected[0] is None:
+            detected[0] = find_modem_port(baud) or ""
+            if detected[0]:
+                out.append(f"Found the phone on {detected[0]}.")
+        return detected[0] or None
+
+    try:
+        for conn in [configured] + [c for c in GAMMU_CONNECTIONS if c != configured]:
+            use_port = "usb" if conn.lower().startswith("dku") else com_port()   # dku2/dku5 find the phone through the Nokia driver
+            if use_port is None:
+                out.append(f"Connection {conn}: skipped (no COM port answered AT).")
+                continue
+            shown, n, err = _gammu_try(exe, use_port, conn)
+            if n:
+                return out + shown + [f"Phone has {n} SMS folders.",
+                                      f"OK: Gammu works with Connection = {conn}. Type it in the Connection box and press Save."]
+            out.append(f"Connection {conn}: " + ("connected but no SMS folder" if shown else "failed") + f" ({err})")
+    except FileNotFoundError:
+        return out + [f"Could not run '{exe}'. Set the gammu.exe path in Settings (Modem driver row)."]
+    except Exception as e:
+        return out + [f"Gammu test failed: {e}"]
+    state = describe_phone_state()[1]
+    return out + [state] + ([] if PHONE_HELP in state else [PHONE_HELP])
 
 
 def run_phone_test(settings):
@@ -3438,6 +3461,9 @@ class EWalletsPOSApp:
         def work():
             lines = run_phone_test(cfg)
             logger.info("Test phone: " + " | ".join(lines))
+            found = re.search(r"Connection = (\w+)\.", "\n".join(lines))
+            if found:
+                self.root.after(0, lambda c=found.group(1): (self.gammu_conn_entry.delete(0, "end"), self.gammu_conn_entry.insert(0, c)))
             self.root.after(0, messagebox.showinfo, "Test phone", "\n".join(lines))
         threading.Thread(target=work, daemon=True).start()
 
@@ -4618,7 +4644,9 @@ class EWalletsPOSApp:
             cfg_path = None
             try:
                 port = str(self.settings["com_port"]).strip()
-                if port.upper() in ("", "AUTO"):
+                if connection.lower().startswith("dku"):
+                    port = "usb"                                    # shortcut: dku2/dku5 find the phone via the Nokia driver, port ignored
+                elif port.upper() in ("", "AUTO"):
                     port = find_modem_port(baud)
                     if not port:
                         raise RuntimeError("AUTO: no COM port answered AT with OK - is the phone plugged in and in modem mode?")

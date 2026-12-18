@@ -1442,3 +1442,52 @@ def test_gammu_phone_test_explains_missing_exe_and_failures(pos):
     lines, _ = _gammu_test(pos, {"identify": (1, "Error opening device")})
     text = "\n".join(lines)
     assert "Error opening device" in text and "PC Suite" in text
+
+
+# ---------------------------------------------------------------- Gammu: try the Nokia protocols (dku2...) automatically
+def _by_connection(pos, table):
+    """Fake gammu: table[(connection, command)] -> (rc, text). Records the connections that were tried."""
+    tried = []
+
+    def fake(exe, cfg, args, timeout=60):
+        conn = next(l.split("=")[1].strip() for l in open(cfg, encoding="ascii") if l.startswith("connection"))
+        if not tried or tried[-1] != conn:
+            tried.append(conn)
+        r = table.get((conn, args[0]), (1, "Error opening device"))
+        if isinstance(r, Exception):
+            raise r
+        return r
+    pos._run_gammu = fake
+    return tried
+
+
+def test_gammu_phone_test_finds_the_nokia_protocol_when_at_cannot_list_folders(pos):
+    tried = _by_connection(pos, {
+        ("at", "identify"): (0, GAMMU_IDENTIFY), ("at", "getsmsfolders"): (1, "Function not supported"),
+        ("dku2", "identify"): (0, GAMMU_IDENTIFY), ("dku2", "getsmsfolders"): (0, GAMMU_FOLDERS)})
+    text = "\n".join(pos.run_phone_test({"modem_driver": "Gammu", "com_port": "COM5", "gammu_path": "g.exe",
+                                          "gammu_connection": "at", "serial_baud": "9600"}))
+    assert tried == ["at", "dku2"]                                    # stops at the first connection that really works
+    assert "Connection = dku2" in text and "Function not supported" in text   # the failed one is explained, not hidden
+
+
+def test_gammu_phone_test_with_a_working_configured_connection_tries_only_that(pos):
+    tried = _by_connection(pos, {("dku2", "identify"): (0, GAMMU_IDENTIFY), ("dku2", "getsmsfolders"): (0, GAMMU_FOLDERS)})
+    pos.run_phone_test({"modem_driver": "Gammu", "com_port": "AUTO", "gammu_path": "g.exe", "gammu_connection": "dku2"})
+    assert tried == ["dku2"]                                          # dku* needs no COM port, so AUTO detection is skipped
+
+
+def test_gammu_phone_test_lists_every_failed_connection(pos):
+    pos._list_serial_ports = lambda: _ports(("COM5", "Nokia 2690 USB Modem"))
+    pos.serial.Serial = _nokia_modem_class([], {"COM5"})
+    tried = _by_connection(pos, {})
+    text = "\n".join(pos.run_phone_test({"modem_driver": "Gammu", "com_port": "AUTO", "gammu_path": "g.exe", "gammu_connection": "at"}))
+    assert tried == ["at", "dku2", "at115200", "dku2at", "dku5"] and "OK:" not in text and "PC Suite" in text
+    assert text.count("Error opening device") == 5
+
+
+def test_gammu_listener_with_dku_connection_does_not_need_a_com_port(make_app, pos):
+    app = make_app(modem_driver="Gammu", gammu_connection="dku2", com_port="AUTO")
+    pos._list_serial_ports = lambda: (_ for _ in ()).throw(AssertionError("dku2 must not scan COM ports"))
+    calls = _run_gammu_listener(app, pos, [GAMMU_OUT])
+    assert calls and "connection = dku2" in calls[0][2]
