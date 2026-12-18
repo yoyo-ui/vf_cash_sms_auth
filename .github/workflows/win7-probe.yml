@@ -1,0 +1,72 @@
+name: Win7 compatibility probe
+
+# Diagnostic only: runs on the win7-probe branch or by hand, never publishes anything.
+on:
+  push:
+    branches: [win7-probe]
+  workflow_dispatch:
+
+jobs:
+  cryptography-versions:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crypto: ["47.0.0", "43.0.3", "42.0.5", "41.0.7"]
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v4
+      with:
+        python-version: '3.8.10'
+    - name: Install and scan _rust.pyd
+      shell: bash
+      run: |
+        python -m pip install --upgrade "pip<25.1"
+        pip install "cryptography==${{ matrix.crypto }}" || { echo "NOT INSTALLABLE on Python 3.8"; exit 0; }
+        python -c "import cryptography,sys; print('cryptography', cryptography.__version__)"
+        python tools/win7_scan.py "$(python -c 'import cryptography,os; print(os.path.dirname(cryptography.__file__))')" || true
+
+  scan-current-build:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v4
+      with:
+        python-version: '3.8.10'
+    - name: Install (same as the real build)
+      run: |
+        python -m pip install --upgrade "pip<25.1"
+        pip install -r requirements-dev.txt
+        pip install cryptography
+        pip freeze
+    - name: Visual C++ runtime DLLs on this runner
+      shell: powershell
+      run: |
+        foreach ($n in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','concrt140.dll') {
+          $f = Join-Path $env:SystemRoot "System32\$n"
+          if (Test-Path $f) { "$n  " + (Get-Item $f).VersionInfo.FileVersion } else { "$n  (not in System32)" }
+        }
+        $py = (Get-Command python).Source | Split-Path
+        Get-ChildItem $py -Filter *.dll | ForEach-Object { $_.Name + "  " + $_.VersionInfo.FileVersion }
+    - name: Build exactly like the main workflow
+      run: |
+        pyinstaller --onefile --noconsole --name "POS_App_Standalone" --hidden-import="escpos" --hidden-import="escpos.printer" --hidden-import="cryptography" --hidden-import="gspread" --hidden-import="oauth2client" --hidden-import="flask" --hidden-import="werkzeug" --collect-all escpos --collect-all cryptography --collect-all gspread --collect-all oauth2client pos_app.py
+    - name: Scan every binary inside the exe
+      shell: bash
+      run: python tools/win7_scan.py dist/POS_App_Standalone.exe || true
+    - name: Versions of the VC runtime DLLs bundled in the exe
+      shell: bash
+      run: |
+        python - <<'PY'
+        import glob, os, subprocess, sys, tempfile
+        sys.path.insert(0, "tools")
+        import win7_scan as w
+        d = tempfile.mkdtemp()
+        w.extract_onefile("dist/POS_App_Standalone.exe", d)
+        for f in sorted(glob.glob(d + "/**/*", recursive=True)):
+            n = os.path.basename(f).lower()
+            if n.startswith(("msvcp140", "vcruntime140", "concrt140", "ucrtbase", "python38")) or n == "_rust.pyd":
+                out = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-Item '%s').VersionInfo.FileVersion" % f],
+                                     capture_output=True, text=True).stdout.strip()
+                print(n, out or "?", os.path.getsize(f))
+        PY

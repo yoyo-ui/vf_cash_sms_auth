@@ -1,0 +1,38 @@
+import glob
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+import win7_scan as w  # noqa: E402
+
+
+def test_flags_post_win7_functions_and_dlls_only():
+    imports = [
+        ("kernel32.dll", "CreateFileW"),                                 # fine on Windows 7
+        ("kernel32.dll", "GetSystemTimePreciseAsFileTime"),              # Windows 8+
+        ("bcryptprimitives.dll", "ProcessPrng"),                         # Windows 10+
+        ("api-ms-win-core-synch-l1-2-0.dll", "#12"),                     # contract missing on Windows 7
+        ("api-ms-win-crt-runtime-l1-1-0.dll", "_exit"),                  # UCRT: fine
+    ]
+    hits = w.flag_imports(imports)
+    assert "kernel32.dll!GetSystemTimePreciseAsFileTime" in hits
+    assert "bcryptprimitives.dll (whole DLL missing on Windows 7)" in hits
+    assert "api-ms-win-core-synch-l1-2-0.dll (whole DLL missing on Windows 7)" in hits
+    assert len(hits) == 3
+
+
+def test_reads_a_real_pe_file_when_one_is_available():
+    candidates = glob.glob(os.path.join(sys.prefix, "**", "*.exe"), recursive=True) + glob.glob(
+        os.path.expanduser("~/.local/share/uv/tools/*/lib/python*/site-packages/distlib/w64.exe"))
+    if not candidates:
+        pytest.skip("no Windows .exe on this machine")
+    imports = w.read_imports(candidates[0])
+    assert any(dll == "kernel32.dll" for dll, _ in imports)              # every Windows program imports kernel32
+
+
+def test_non_pe_files_are_ignored(tmp_path):
+    f = tmp_path / "x.dll"
+    f.write_bytes(b"not a pe file at all" * 10)
+    assert w.read_imports(str(f)) == []
