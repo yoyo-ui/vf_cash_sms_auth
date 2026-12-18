@@ -10,11 +10,11 @@ import win7_scan as w  # noqa: E402
 
 def test_flags_post_win7_functions_and_dlls_only():
     imports = [
-        ("kernel32.dll", "CreateFileW"),                                 # fine on Windows 7
-        ("kernel32.dll", "GetSystemTimePreciseAsFileTime"),              # Windows 8+
-        ("bcryptprimitives.dll", "ProcessPrng"),                         # Windows 10+
-        ("api-ms-win-core-synch-l1-2-0.dll", "#12"),                     # contract missing on Windows 7
-        ("api-ms-win-crt-runtime-l1-1-0.dll", "_exit"),                  # UCRT: fine
+        ("kernel32.dll", "CreateFileW", "static"),                       # fine on Windows 7
+        ("kernel32.dll", "GetSystemTimePreciseAsFileTime", "static"),    # Windows 8+
+        ("bcryptprimitives.dll", "ProcessPrng", "static"),               # Windows 10+
+        ("api-ms-win-core-synch-l1-2-0.dll", "#12", "static"),           # contract missing on Windows 7
+        ("api-ms-win-crt-runtime-l1-1-0.dll", "_exit", "static"),        # UCRT: fine
     ]
     hits = w.flag_imports(imports)
     assert "kernel32.dll!GetSystemTimePreciseAsFileTime" in hits
@@ -29,10 +29,15 @@ def test_reads_a_real_pe_file_when_one_is_available():
     if not candidates:
         pytest.skip("no Windows .exe on this machine")
     imports = w.read_imports(candidates[0])
-    assert any(dll == "kernel32.dll" for dll, _ in imports)              # every Windows program imports kernel32
+    assert any(dll == "kernel32.dll" for dll, _, _ in imports)              # every Windows program imports kernel32
 
 
 def test_non_pe_files_are_ignored(tmp_path):
     f = tmp_path / "x.dll"
     f.write_bytes(b"not a pe file at all" * 10)
     assert w.read_imports(str(f)) == []
+
+
+def test_delay_load_imports_are_reported_but_marked():
+    hits = w.flag_imports([("kernel32.dll", "WaitOnAddress", "delay")])
+    assert hits == ["delay-load: kernel32.dll!WaitOnAddress"]

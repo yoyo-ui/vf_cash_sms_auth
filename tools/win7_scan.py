@@ -53,7 +53,7 @@ def _cstr(data, off):
 
 
 def read_imports(path):
-    """[(dll_lowercase, function_name_or_'#ordinal')] from the import and delay-import tables. [] if not a PE."""
+    """[(dll_lowercase, function_name_or_'#ordinal', 'static'|'delay')] from the import tables. [] if not a PE."""
     with open(path, "rb") as fh:
         data = fh.read()
     if data[:2] != b"MZ" or len(data) < 0x40:
@@ -70,18 +70,18 @@ def read_imports(path):
     step, flag = (8, 1 << 63) if plus else (4, 1 << 31)
     result = []
 
-    def thunks(rva, dll):
+    def thunks(rva, dll, kind):
         off = _rva(secs, rva)
         while off is not None:
             value = int.from_bytes(data[off:off + step], "little")
             if value == 0:
                 break
             if value & flag:
-                result.append((dll, f"#{value & 0xFFFF}"))
+                result.append((dll, f"#{value & 0xFFFF}", kind))
             else:
                 name_off = _rva(secs, value & 0x7FFFFFFF)
                 if name_off is not None:
-                    result.append((dll, _cstr(data, name_off + 2)))
+                    result.append((dll, _cstr(data, name_off + 2), kind))
             off += step
 
     imp_rva, imp_size = struct.unpack_from("<II", data, dirs + 8)
@@ -90,7 +90,7 @@ def read_imports(path):
         oft, _, _, name_rva, ft = struct.unpack_from("<IIIII", data, off)
         if not name_rva:
             break
-        thunks(oft or ft, _cstr(data, _rva(secs, name_rva)).lower())
+        thunks(oft or ft, _cstr(data, _rva(secs, name_rva)).lower(), "static")
         off += 20
     if len(data) >= dirs + 13 * 8 + 8:                                     # delay-load table (Rust / MSVC use it)
         d_rva, _ = struct.unpack_from("<II", data, dirs + 13 * 8)
@@ -99,19 +99,19 @@ def read_imports(path):
             attrs, name_rva, _, _, int_rva = struct.unpack_from("<IIIII", data, off)
             if not name_rva:
                 break
-            thunks(int_rva, _cstr(data, _rva(secs, name_rva)).lower())
+            thunks(int_rva, _cstr(data, _rva(secs, name_rva)).lower(), "delay")
             off += 32
     return result
 
 
 def flag_imports(imports):
-    """Messages for the imports Windows 7 cannot satisfy."""
+    """Messages for the imports Windows 7 cannot satisfy. Static ones stop the program from loading; delay-load ones
+    (prefixed 'delay-load:') only fail when that function is actually called, often behind a fallback."""
     out = []
-    for dll, func in imports:
-        if dll in DENY_DLLS:
-            out.append(f"{dll} (whole DLL missing on Windows 7)")
-        elif func in DENY_FUNCS:
-            out.append(f"{dll}!{func}")
+    for dll, func, kind in imports:
+        what = f"{dll} (whole DLL missing on Windows 7)" if dll in DENY_DLLS else (f"{dll}!{func}" if func in DENY_FUNCS else "")
+        if what:
+            out.append(("delay-load: " if kind == "delay" else "") + what)
     return sorted(set(out))
 
 
@@ -162,11 +162,12 @@ def main(argv):
             print(f"?? {f}: unreadable ({e})")
             continue
         if hits:
-            bad += 1
-            print(f"FLAGGED {f}")
+            hard = any(not h.startswith("delay-load: ") for h in hits)
+            bad += hard
+            print(f"{'FLAGGED' if hard else 'note (delay-load only)'} {f}")
             for h in hits:
                 print(f"    {h}")
-    print(f"{'FAIL' if bad else 'OK'}: {bad} file(s) import something Windows 7 does not have")
+    print(f"{'FAIL' if bad else 'OK'}: {bad} file(s) statically import something Windows 7 does not have")
     return 1 if bad else 0
 
 
