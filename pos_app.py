@@ -516,8 +516,13 @@ def run_phone_test(settings):
                 out.append(f"Storage {st}: {m.group(1)} of {m.group(2)} messages stored.")
             else:
                 out.append(f"Storage {st}: not supported by this phone.")
-        out.append("OK: the phone looks ready." if found else
-                   "Problem: the phone accepts no message storage (SM/ME), so reading will probably fail.")
+        if found:
+            out.append("OK: the phone looks ready.")
+        else:
+            out.append("Problem: the phone accepts no message storage (SM/ME), so reading will probably fail.")
+            for cmd in ("AT+CPIN?", "AT+CMGF=1", "AT+CPMS?", "AT+CPMS=?"):   # raw answers show why: no SIM, SIM PIN, or no SMS over AT
+                reply = " ".join(l.strip() for l in at_exchange(ser, cmd)[1].splitlines() if l.strip() and l.strip() != cmd)
+                out.append(f"{cmd} -> {reply[:90] or '(no answer)'}")
     except Exception as e:
         out.append(f"Could not open {port}: {e}")
     finally:

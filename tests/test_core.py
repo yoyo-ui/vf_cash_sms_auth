@@ -1186,6 +1186,7 @@ def test_phone_test_warns_when_no_storage_is_accepted(pos):
     pos.serial.Serial = _diag_modem([], storages={})
     text = "\n".join(pos.run_phone_test({"com_port": "COM5", "serial_baud": "9600"}))
     assert "storage" in text.lower() and "SM" in text
+    assert "AT+CPIN? ->" in text and "AT+CPMS=? ->" in text          # raw answers explain why (no SIM / PIN / no SMS over AT)
 
 
 # ---------------------------------------------------------------- SMS approval code (second channel to the owner)
