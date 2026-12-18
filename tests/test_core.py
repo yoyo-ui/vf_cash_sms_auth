@@ -1149,7 +1149,7 @@ def _diag_modem(log, storages=None, ati="Nokia 2690", at_ok=True):
             cmd = b.decode("ascii").strip(); log.append(cmd)
             if not at_ok:
                 return
-            if cmd.startswith("AT+CPMS="):
+            if cmd.startswith("AT+CPMS=\""):
                 st = cmd.split('"')[1]
                 u, t = storages.get(st, (None, None))
                 self.out += (f"\r\n+CPMS: {u},{t},{u},{t},{u},{t}\r\n\r\nOK\r\n".encode() if u is not None else b"\r\nERROR\r\n")
